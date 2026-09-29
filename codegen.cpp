@@ -62,6 +62,7 @@ void CodeGenerator::resetFunctionState()
     stackOffsets.clear();
     arrayOffsets.clear();
     arraySizes.clear();
+    pointerVars.clear();
     stackSize = 0;
 
     currentFunction.clear();
@@ -115,7 +116,7 @@ void CodeGenerator::collectOperands(
     //
     // Every int occupies 4 bytes.
     // --------------------------------------------------------
-    int nextOffset = -4;
+    int nextOffset = 0;
 
     for (const auto& inst : instructions)
     {
@@ -135,10 +136,10 @@ void CodeGenerator::collectOperands(
             if (size <= 0)
                 continue;
 
+            int bytes = (size * 4 + 7) & ~7;
+            nextOffset -= bytes;
             arrayOffsets[inst.result] = nextOffset;
             arraySizes[inst.result] = size;
-
-            nextOffset -= size * 4;
         }
     }
 
@@ -165,8 +166,8 @@ void CodeGenerator::collectOperands(
 
         if (stackOffsets.find(operand) == stackOffsets.end())
         {
-            stackOffsets[operand] = nextOffset;
             nextOffset -= 8;
+            stackOffsets[operand] = nextOffset;
         }
     };
 
@@ -178,8 +179,9 @@ void CodeGenerator::collectOperands(
                 break;
 
             case IROpcode::ADDRESS:
-                // operand1 is an array name, operand2 is a byte offset.
+                // operand1 is an array name or variable name, operand2 is a byte offset.
                 addOperand(inst.result);
+                addOperand(inst.operand1);
                 addOperand(inst.operand2);
                 break;
 
@@ -264,6 +266,37 @@ void CodeGenerator::collectOperands(
         }
     }
 
+    pointerVars.clear();
+    bool ptrChanged = true;
+    while (ptrChanged)
+    {
+        ptrChanged = false;
+        for (const auto& inst : instructions)
+        {
+            if (inst.opcode == IROpcode::ADDRESS)
+            {
+                if (pointerVars.insert(inst.result).second)
+                    ptrChanged = true;
+            }
+            else if (inst.opcode == IROpcode::PARAM)
+            {
+                if (!inst.operand1.empty() && inst.operand1.find('*') != string::npos)
+                {
+                    if (pointerVars.insert(inst.result).second)
+                        ptrChanged = true;
+                }
+            }
+            else if (inst.opcode == IROpcode::ASSIGN)
+            {
+                if (pointerVars.count(inst.operand1))
+                {
+                    if (pointerVars.insert(inst.result).second)
+                        ptrChanged = true;
+                }
+            }
+        }
+    }
+
     stackSize = calculateStackSize();
 }
 
@@ -279,8 +312,15 @@ int CodeGenerator::getOffset(const string& name)
         return it->second;
     }
 
+    int arrayBytes = 0;
+    for (const auto& item : arraySizes)
+    {
+        arrayBytes += item.second * 4;
+    }
+    arrayBytes = (arrayBytes + 7) & ~7;
+
     // Allocate a new slot if necessary.
-    int offset = -4 -
+    int offset = -arrayBytes - 8 -
         static_cast<int>(stackOffsets.size()) * 8;
 
     stackOffsets[name] = offset;
@@ -341,21 +381,22 @@ void CodeGenerator::emitArrayAddress(
     const string& byteOffset,
     const string& targetRegister)
 {
+    int baseOffset = 0;
     auto it = arrayOffsets.find(arrayName);
 
-    if (it == arrayOffsets.end())
+    if (it != arrayOffsets.end())
     {
-        cerr << "Code generation error: unknown array '"
-             << arrayName << "'.\n";
-        out << "    xor " << targetRegister
-            << ", " << targetRegister << "\n";
-        return;
+        baseOffset = it->second;
+    }
+    else
+    {
+        baseOffset = getOffset(arrayName);
     }
 
-    // Array base.
+    // Array or variable base.
     out << "    lea " << targetRegister
         << ", [rbp"
-        << it->second
+        << baseOffset
         << "]\n";
 
     if (!byteOffset.empty() && byteOffset != "0")
@@ -452,7 +493,7 @@ void CodeGenerator::emitCallArgument(
     int index
 )
 {
-    static const char* argumentRegisters[] =
+    static const char* argumentRegisters32[] =
     {
         "edi",
         "esi",
@@ -460,6 +501,16 @@ void CodeGenerator::emitCallArgument(
         "ecx",
         "r8d",
         "r9d"
+    };
+
+    static const char* argumentRegisters64[] =
+    {
+        "rdi",
+        "rsi",
+        "rdx",
+        "rcx",
+        "r8",
+        "r9"
     };
 
     if (index < 0 || index >= 6)
@@ -471,25 +522,39 @@ void CodeGenerator::emitCallArgument(
         return;
     }
 
-    const char* reg = argumentRegisters[index];
-
-    if (isNumber(operand))
+    if (pointerVars.count(operand))
     {
-        out << "    mov "
-            << reg
-            << ", "
-            << operand
-            << "\n";
+        const char* reg = argumentRegisters64[index];
+        if (isNumber(operand))
+        {
+            out << "    mov " << reg << ", " << operand << "\n";
+        }
+        else
+        {
+            int offset = getOffset(operand);
+            out << "    mov " << reg << ", QWORD PTR [rbp" << offset << "]\n";
+        }
     }
     else
     {
-        int offset = getOffset(operand);
-        out << "    mov "
-            << reg
-            << ", DWORD PTR [rbp"
-            << (offset < 0 ? "" : "-")
-            << offset
-            << "]\n";
+        const char* reg = argumentRegisters32[index];
+        if (isNumber(operand))
+        {
+            out << "    mov "
+                << reg
+                << ", "
+                << operand
+                << "\n";
+        }
+        else
+        {
+            int offset = getOffset(operand);
+            out << "    mov "
+                << reg
+                << ", DWORD PTR [rbp"
+                << offset
+                << "]\n";
+        }
     }
 }
 
@@ -583,7 +648,7 @@ void CodeGenerator::emitParameterMove(
     int index
 )
 {
-    static const vector<string> parameterRegisters =
+    static const vector<string> parameterRegisters32 =
     {
         "edi",
         "esi",
@@ -593,9 +658,19 @@ void CodeGenerator::emitParameterMove(
         "r9d"
     };
 
+    static const vector<string> parameterRegisters64 =
+    {
+        "rdi",
+        "rsi",
+        "rdx",
+        "rcx",
+        "r8",
+        "r9"
+    };
+
     if (index < 0 ||
         index >= static_cast<int>(
-            parameterRegisters.size()))
+            parameterRegisters32.size()))
     {
         cerr
             << "Error: more than 6 integer parameters "
@@ -606,11 +681,22 @@ void CodeGenerator::emitParameterMove(
 
     int offset = getOffset(parameterName);
 
-    out << "    mov DWORD PTR [rbp"
-        << offset
-        << "], "
-        << parameterRegisters[index]
-        << "\n";
+    if (pointerVars.count(parameterName))
+    {
+        out << "    mov QWORD PTR [rbp"
+            << offset
+            << "], "
+            << parameterRegisters64[index]
+            << "\n";
+    }
+    else
+    {
+        out << "    mov DWORD PTR [rbp"
+            << offset
+            << "], "
+            << parameterRegisters32[index]
+            << "\n";
+    }
 }
 
 
@@ -764,19 +850,37 @@ bool CodeGenerator::generate(
 
                 case IROpcode::ASSIGN:
                 {
-                    emitOperand(
-                        out,
-                        inst.operand1,
-                        "eax"
-                    );
+                    int offset = getOffset(inst.result);
+                    if (pointerVars.count(inst.result) || pointerVars.count(inst.operand1))
+                    {
+                        if (inst.operand1.empty())
+                        {
+                            out << "    xor rax, rax\n";
+                        }
+                        else if (isNumber(inst.operand1))
+                        {
+                            out << "    mov rax, " << inst.operand1 << "\n";
+                        }
+                        else
+                        {
+                            int srcOffset = getOffset(inst.operand1);
+                            out << "    mov rax, QWORD PTR [rbp" << srcOffset << "]\n";
+                        }
+                        out << "    mov QWORD PTR [rbp" << offset << "], rax\n";
+                    }
+                    else
+                    {
+                        emitOperand(
+                            out,
+                            inst.operand1,
+                            "eax"
+                        );
 
-                    int offset =
-                        getOffset(inst.result);
-
-                    out
-                        << "    mov DWORD PTR [rbp"
-                        << offset
-                        << "], eax\n";
+                        out
+                            << "    mov DWORD PTR [rbp"
+                            << offset
+                            << "], eax\n";
+                    }
 
                     break;
                 }
@@ -1299,13 +1403,21 @@ bool CodeGenerator::generate(
                         << addressOffset
                         << "]\n";
 
-                    out << "    mov eax, DWORD PTR [rax]\n";
-
                     int resultOffset = getOffset(inst.result);
-
-                    out << "    mov DWORD PTR [rbp"
-                        << resultOffset
-                        << "], eax\n";
+                    if (pointerVars.count(inst.result))
+                    {
+                        out << "    mov rax, QWORD PTR [rax]\n";
+                        out << "    mov QWORD PTR [rbp"
+                            << resultOffset
+                            << "], rax\n";
+                    }
+                    else
+                    {
+                        out << "    mov eax, DWORD PTR [rax]\n";
+                        out << "    mov DWORD PTR [rbp"
+                            << resultOffset
+                            << "], eax\n";
+                    }
 
                     break;
                 }
@@ -1318,12 +1430,23 @@ bool CodeGenerator::generate(
                         << addressOffset
                         << "]\n";
 
-                    emitOperand(
-                        out,
-                        inst.operand2,
-                        "ecx");
+                    if (pointerVars.count(inst.operand2))
+                    {
+                        int valOffset = getOffset(inst.operand2);
+                        out << "    mov rcx, QWORD PTR [rbp"
+                            << valOffset
+                            << "]\n";
+                        out << "    mov QWORD PTR [rax], rcx\n";
+                    }
+                    else
+                    {
+                        emitOperand(
+                            out,
+                            inst.operand2,
+                            "ecx");
 
-                    out << "    mov DWORD PTR [rax], ecx\n";
+                        out << "    mov DWORD PTR [rax], ecx\n";
+                    }
 
                     break;
                 }
@@ -1427,11 +1550,26 @@ case IROpcode::LABEL:
                 {
                     if (!inst.operand1.empty())
                     {
-                        emitOperand(
-                            out,
-                            inst.operand1,
-                            "eax"
-                        );
+                        if (pointerVars.count(inst.operand1))
+                        {
+                            if (isNumber(inst.operand1))
+                            {
+                                out << "    mov rax, " << inst.operand1 << "\n";
+                            }
+                            else
+                            {
+                                int offset = getOffset(inst.operand1);
+                                out << "    mov rax, QWORD PTR [rbp" << offset << "]\n";
+                            }
+                        }
+                        else
+                        {
+                            emitOperand(
+                                out,
+                                inst.operand1,
+                                "eax"
+                            );
+                        }
                     }
                     else
                     {
@@ -1494,12 +1632,20 @@ case IROpcode::LABEL:
                         << inst.label
                         << "\n";
 
-                    // Integer return value is in EAX.
+                    // Return value is in RAX/EAX.
                     int offset = getOffset(inst.result);
-                    out << "    mov DWORD PTR [rbp"
-                        << (offset < 0 ? "" : "-")
-                        << offset
-                        << "], eax\n";
+                    if (pointerVars.count(inst.result))
+                    {
+                        out << "    mov QWORD PTR [rbp"
+                            << offset
+                            << "], rax\n";
+                    }
+                    else
+                    {
+                        out << "    mov DWORD PTR [rbp"
+                            << offset
+                            << "], eax\n";
+                    }
 
                     // Ready for the next call.
                     argumentIndex = 0;
@@ -1653,19 +1799,37 @@ case IROpcode::LABEL:
 
                 case IROpcode::ASSIGN:
                 {
-                    emitOperand(
-                        out,
-                        inst.operand1,
-                        "eax"
-                    );
+                    int offset = getOffset(inst.result);
+                    if (pointerVars.count(inst.result) || pointerVars.count(inst.operand1))
+                    {
+                        if (inst.operand1.empty())
+                        {
+                            out << "    xor rax, rax\n";
+                        }
+                        else if (isNumber(inst.operand1))
+                        {
+                            out << "    mov rax, " << inst.operand1 << "\n";
+                        }
+                        else
+                        {
+                            int srcOffset = getOffset(inst.operand1);
+                            out << "    mov rax, QWORD PTR [rbp" << srcOffset << "]\n";
+                        }
+                        out << "    mov QWORD PTR [rbp" << offset << "], rax\n";
+                    }
+                    else
+                    {
+                        emitOperand(
+                            out,
+                            inst.operand1,
+                            "eax"
+                        );
 
-                    int offset =
-                        getOffset(inst.result);
-
-                    out
-                        << "    mov DWORD PTR [rbp"
-                        << offset
-                        << "], eax\n";
+                        out
+                            << "    mov DWORD PTR [rbp"
+                            << offset
+                            << "], eax\n";
+                    }
 
                     break;
                 }
@@ -2170,13 +2334,21 @@ case IROpcode::LABEL:
                         << addressOffset
                         << "]\n";
 
-                    out << "    mov eax, DWORD PTR [rax]\n";
-
                     int resultOffset = getOffset(inst.result);
-
-                    out << "    mov DWORD PTR [rbp"
-                        << resultOffset
-                        << "], eax\n";
+                    if (pointerVars.count(inst.result))
+                    {
+                        out << "    mov rax, QWORD PTR [rax]\n";
+                        out << "    mov QWORD PTR [rbp"
+                            << resultOffset
+                            << "], rax\n";
+                    }
+                    else
+                    {
+                        out << "    mov eax, DWORD PTR [rax]\n";
+                        out << "    mov DWORD PTR [rbp"
+                            << resultOffset
+                            << "], eax\n";
+                    }
 
                     break;
                 }
@@ -2189,12 +2361,23 @@ case IROpcode::LABEL:
                         << addressOffset
                         << "]\n";
 
-                    emitOperand(
-                        out,
-                        inst.operand2,
-                        "ecx");
+                    if (pointerVars.count(inst.operand2))
+                    {
+                        int valOffset = getOffset(inst.operand2);
+                        out << "    mov rcx, QWORD PTR [rbp"
+                            << valOffset
+                            << "]\n";
+                        out << "    mov QWORD PTR [rax], rcx\n";
+                    }
+                    else
+                    {
+                        emitOperand(
+                            out,
+                            inst.operand2,
+                            "ecx");
 
-                    out << "    mov DWORD PTR [rax], ecx\n";
+                        out << "    mov DWORD PTR [rax], ecx\n";
+                    }
 
                     break;
                 }
@@ -2298,11 +2481,26 @@ case IROpcode::LABEL:
                 {
                     if (!inst.operand1.empty())
                     {
-                        emitOperand(
-                            out,
-                            inst.operand1,
-                            "eax"
-                        );
+                        if (pointerVars.count(inst.operand1))
+                        {
+                            if (isNumber(inst.operand1))
+                            {
+                                out << "    mov rax, " << inst.operand1 << "\n";
+                            }
+                            else
+                            {
+                                int offset = getOffset(inst.operand1);
+                                out << "    mov rax, QWORD PTR [rbp" << offset << "]\n";
+                            }
+                        }
+                        else
+                        {
+                            emitOperand(
+                                out,
+                                inst.operand1,
+                                "eax"
+                            );
+                        }
                     }
                     else
                     {
@@ -2365,12 +2563,20 @@ case IROpcode::LABEL:
                         << inst.label
                         << "\n";
 
-                    // Integer return value is in EAX.
+                    // Return value is in RAX/EAX.
                     int offset = getOffset(inst.result);
-                    out << "    mov DWORD PTR [rbp"
-                        << (offset < 0 ? "" : "-")
-                        << offset
-                        << "], eax\n";
+                    if (pointerVars.count(inst.result))
+                    {
+                        out << "    mov QWORD PTR [rbp"
+                            << offset
+                            << "], rax\n";
+                    }
+                    else
+                    {
+                        out << "    mov DWORD PTR [rbp"
+                            << offset
+                            << "], eax\n";
+                    }
 
                     // Ready for the next call.
                     argumentIndex = 0;

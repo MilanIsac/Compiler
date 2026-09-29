@@ -5,6 +5,7 @@
 #include "ir.h"
 #include "optimizer.h"
 #include "codegen.h"
+#include "cfg.h"
 
 #include <fstream>
 #include <iostream>
@@ -133,6 +134,17 @@ int main(int argc, char* argv[])
 
     std::cout << "\n=== OPTIMIZED IR ===\n";
     printIR(ir);
+
+    // --------------------------------------------------------
+    // 5B. Control Flow Graph & Basic Blocks
+    // --------------------------------------------------------
+    std::cout << "\n=== CONTROL FLOW GRAPH (CFG) ===\n";
+    std::vector<ControlFlowGraph> cfgs = ControlFlowGraph::buildAll(ir);
+    for (const auto& cfg : cfgs)
+    {
+        cfg.print(std::cout);
+        cfg.printDominance(std::cout);
+    }
 
     // --------------------------------------------------------
     // 6. Code Generation

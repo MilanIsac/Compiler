@@ -476,7 +476,7 @@ static bool copyAndConstantPropagation(
         // Propagate operand1
         // --------------------------------------------------------
 
-        if (!inst.operand1.empty())
+        if (!inst.operand1.empty() && inst.opcode != IROpcode::ADDRESS)
         {
             auto it = valueMap.find(inst.operand1);
             if (it != valueMap.end())
