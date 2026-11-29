@@ -30,7 +30,15 @@ enum class NodeType
 
     IF,
     WHILE,
+    DO_WHILE,
     FOR,
+    BREAK,
+    CONTINUE,
+    SWITCH,
+    CASE,
+    DEFAULT,
+    GOTO,
+    LABEL_STMT,
     RETURN,
     BLOCK,
 

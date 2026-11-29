@@ -61,7 +61,12 @@ private:
     ASTNode* parseReturn();
     ASTNode* parseIf();
     ASTNode* parseWhile();
+    ASTNode* parseDoWhile();
     ASTNode* parseFor();
+    ASTNode* parseBreak();
+    ASTNode* parseContinue();
+    ASTNode* parseSwitch();
+    ASTNode* parseGoto();
     ASTNode* parseBlock();
 
     // ========================================================

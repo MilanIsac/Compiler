@@ -1120,6 +1120,162 @@ ASTNode* Parser::parseWhile()
     return node;
 }
 
+ASTNode* Parser::parseDoWhile()
+{
+    advance(); // Consume 'do'
+
+    ASTNode* body = check("{") ? parseBlock() : statement();
+
+    if (!match("while"))
+    {
+        std::cerr << "Parser error: expected 'while' after do-while body\n";
+        return nullptr;
+    }
+
+    if (!match("("))
+    {
+        std::cerr << "Parser error: expected '(' after while in do-while\n";
+        return nullptr;
+    }
+
+    ASTNode* condition = expression();
+
+    if (!match(")"))
+    {
+        std::cerr << "Parser error: expected ')' after do-while condition\n";
+    }
+
+    if (!match(";"))
+    {
+        std::cerr << "Parser error: expected ';' after do-while\n";
+    }
+
+    ASTNode* node = new ASTNode(NodeType::DO_WHILE, "DO_WHILE");
+    node->left = condition;
+    node->right = body;
+    return node;
+}
+
+ASTNode* Parser::parseBreak()
+{
+    advance(); // Consume 'break'
+    if (!match(";"))
+    {
+        std::cerr << "Parser error: expected ';' after break\n";
+    }
+    return new ASTNode(NodeType::BREAK, "BREAK");
+}
+
+ASTNode* Parser::parseContinue()
+{
+    advance(); // Consume 'continue'
+    if (!match(";"))
+    {
+        std::cerr << "Parser error: expected ';' after continue\n";
+    }
+    return new ASTNode(NodeType::CONTINUE, "CONTINUE");
+}
+
+ASTNode* Parser::parseGoto()
+{
+    advance(); // Consume 'goto'
+    if (peek().type != TokenType::IDENTIFIER)
+    {
+        std::cerr << "Parser error: expected label identifier after goto\n";
+        return nullptr;
+    }
+    std::string label = peek().value;
+    advance();
+    if (!match(";"))
+    {
+        std::cerr << "Parser error: expected ';' after goto label\n";
+    }
+    return new ASTNode(NodeType::GOTO, label);
+}
+
+ASTNode* Parser::parseSwitch()
+{
+    advance(); // Consume 'switch'
+
+    if (!match("("))
+    {
+        std::cerr << "Parser error: expected '(' after switch\n";
+        return nullptr;
+    }
+
+    ASTNode* expr = expression();
+
+    if (!match(")"))
+    {
+        std::cerr << "Parser error: expected ')' after switch expression\n";
+    }
+
+    if (!match("{"))
+    {
+        std::cerr << "Parser error: expected '{' after switch\n";
+        return nullptr;
+    }
+
+    ASTNode* switchNode = new ASTNode(NodeType::SWITCH, "SWITCH");
+    switchNode->left = expr;
+
+    while (!check("}") && !(peek().type == TokenType::UNKNOWN && peek().value.empty()))
+    {
+        if (check("case"))
+        {
+            advance(); // Consume 'case'
+            ASTNode* caseExpr = expression();
+            if (!match(":"))
+            {
+                std::cerr << "Parser error: expected ':' after case expression\n";
+            }
+            ASTNode* caseNode = new ASTNode(NodeType::CASE, "CASE");
+            caseNode->left = caseExpr;
+            while (!check("case") && !check("default") && !check("}") &&
+                   !(peek().type == TokenType::UNKNOWN && peek().value.empty()))
+            {
+                ASTNode* stmt = statement();
+                if (stmt)
+                {
+                    caseNode->children.push_back(stmt);
+                }
+            }
+            switchNode->children.push_back(caseNode);
+        }
+        else if (check("default"))
+        {
+            advance(); // Consume 'default'
+            if (!match(":"))
+            {
+                std::cerr << "Parser error: expected ':' after default\n";
+            }
+            ASTNode* defaultNode = new ASTNode(NodeType::DEFAULT, "DEFAULT");
+            while (!check("case") && !check("default") && !check("}") &&
+                   !(peek().type == TokenType::UNKNOWN && peek().value.empty()))
+            {
+                ASTNode* stmt = statement();
+                if (stmt)
+                {
+                    defaultNode->children.push_back(stmt);
+                }
+            }
+            switchNode->children.push_back(defaultNode);
+        }
+        else
+        {
+            std::cerr << "Parser error: expected 'case' or 'default' inside switch\n";
+            advance();
+        }
+    }
+
+    if (!match("}"))
+    {
+        std::cerr << "Parser error: expected '}' at end of switch\n";
+    }
+
+    return switchNode;
+}
+
 // ============================================================
 // For statement
 // ============================================================
@@ -1243,6 +1399,16 @@ ASTNode* Parser::statement()
         return nullptr;
     }
 
+    if (t.type == TokenType::IDENTIFIER &&
+        pos + 1 < tokens.size() &&
+        tokens[pos + 1].value == ":")
+    {
+        std::string label = t.value;
+        advance(); // identifier
+        advance(); // ':'
+        return new ASTNode(NodeType::LABEL_STMT, label);
+    }
+
     if (t.type == TokenType::KEYWORD)
     {
         if (t.value == "if")
@@ -1253,9 +1419,29 @@ ASTNode* Parser::statement()
         {
             return parseWhile();
         }
+        if (t.value == "do")
+        {
+            return parseDoWhile();
+        }
         if (t.value == "for")
         {
             return parseFor();
+        }
+        if (t.value == "break")
+        {
+            return parseBreak();
+        }
+        if (t.value == "continue")
+        {
+            return parseContinue();
+        }
+        if (t.value == "switch")
+        {
+            return parseSwitch();
+        }
+        if (t.value == "goto")
+        {
+            return parseGoto();
         }
         if (t.value == "return")
         {

@@ -107,6 +107,11 @@ private:
     SymbolInfo lookupSymbol(const std::string& name);
     Type lookupVariable(const std::string& name);
 
+    int loopDepth = 0;
+    int switchDepth = 0;
+    std::vector<std::string> declaredLabels;
+    std::vector<std::string> usedLabels;
+
 public:
     // --------------------------------------------------------
     // Fast Type helpers

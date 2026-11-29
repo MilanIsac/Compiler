@@ -513,6 +513,7 @@ void IRGenerator::generate(ASTNode* node)
 
     if (node->type == NodeType::FUNCTION)
     {
+        currentFuncName = node->value;
         /*
             AST representation:
 
@@ -631,7 +632,7 @@ void IRGenerator::generate(ASTNode* node)
     if (node->type == NodeType::ASSIGN ||
         node->type == NodeType::VAR_DECL)
     {
-        if (!node->left)
+        if (!node->left || !node->right)
         {
             return;
         }
@@ -837,6 +838,7 @@ void IRGenerator::generate(ASTNode* node)
     {
         std::string startLabel = newLabel();
         std::string bodyLabel = newLabel();
+        std::string updateLabel = newLabel();
         std::string endLabel = newLabel();
 
         instructions.push_back({
@@ -861,7 +863,11 @@ void IRGenerator::generate(ASTNode* node)
             bodyLabel
         });
 
+        breakLabels.push_back(endLabel);
+        continueLabels.push_back(startLabel);
         generate(node->right);
+        breakLabels.pop_back();
+        continueLabels.pop_back();
 
         instructions.push_back({
             IROpcode::JUMP,
@@ -882,6 +888,105 @@ void IRGenerator::generate(ASTNode* node)
         return;
     }
 
+    if (node->type == NodeType::DO_WHILE)
+    {
+        std::string bodyLabel = newLabel();
+        std::string condLabel = newLabel();
+        std::string endLabel = newLabel();
+
+        instructions.push_back({IROpcode::LABEL, "", "", "", bodyLabel});
+
+        breakLabels.push_back(endLabel);
+        continueLabels.push_back(condLabel);
+        generate(node->right);
+        breakLabels.pop_back();
+        continueLabels.pop_back();
+
+        instructions.push_back({IROpcode::LABEL, "", "", "", condLabel});
+        generateCondition(node->left, bodyLabel, endLabel);
+        instructions.push_back({IROpcode::LABEL, "", "", "", endLabel});
+        return;
+    }
+
+    if (node->type == NodeType::BREAK)
+    {
+        if (!breakLabels.empty())
+        {
+            instructions.push_back({IROpcode::JUMP, "", "", "", breakLabels.back()});
+        }
+        return;
+    }
+
+    if (node->type == NodeType::CONTINUE)
+    {
+        if (!continueLabels.empty())
+        {
+            instructions.push_back({IROpcode::JUMP, "", "", "", continueLabels.back()});
+        }
+        return;
+    }
+
+    if (node->type == NodeType::GOTO)
+    {
+        instructions.push_back({IROpcode::JUMP, "", "", "", currentFuncName + "_user_" + node->value});
+        return;
+    }
+
+    if (node->type == NodeType::LABEL_STMT)
+    {
+        instructions.push_back({IROpcode::LABEL, "", "", "", currentFuncName + "_user_" + node->value});
+        return;
+    }
+
+    if (node->type == NodeType::SWITCH)
+    {
+        std::string scrutinee = generateExpression(node->left);
+        std::string endLabel = newLabel();
+        std::string defaultLabel = "";
+        std::vector<std::string> caseLabels;
+
+        for (ASTNode* child : node->children)
+        {
+            if (!child) continue;
+            if (child->type == NodeType::CASE)
+            {
+                std::string lbl = newLabel();
+                caseLabels.push_back(lbl);
+                std::string caseVal = generateExpression(child->left);
+                instructions.push_back({IROpcode::JUMP_IF_EQ, "", scrutinee, caseVal, lbl});
+            }
+            else if (child->type == NodeType::DEFAULT)
+            {
+                defaultLabel = newLabel();
+            }
+        }
+
+        instructions.push_back({IROpcode::JUMP, "", "", "", defaultLabel.empty() ? endLabel : defaultLabel});
+
+        breakLabels.push_back(endLabel);
+        size_t caseIdx = 0;
+        for (ASTNode* child : node->children)
+        {
+            if (!child) continue;
+            if (child->type == NodeType::CASE)
+            {
+                instructions.push_back({IROpcode::LABEL, "", "", "", caseLabels[caseIdx++]});
+            }
+            else if (child->type == NodeType::DEFAULT)
+            {
+                instructions.push_back({IROpcode::LABEL, "", "", "", defaultLabel});
+            }
+            for (ASTNode* stmt : child->children)
+            {
+                generate(stmt);
+            }
+        }
+        breakLabels.pop_back();
+
+        instructions.push_back({IROpcode::LABEL, "", "", "", endLabel});
+        return;
+    }
+
     // ========================================================
     // FOR
     // ========================================================
@@ -890,6 +995,7 @@ void IRGenerator::generate(ASTNode* node)
     {
         std::string startLabel = newLabel();
         std::string bodyLabel = newLabel();
+        std::string updateLabel = newLabel();
         std::string endLabel = newLabel();
 
         // Initialization
@@ -928,8 +1034,20 @@ void IRGenerator::generate(ASTNode* node)
 
         if (node->fourth)
         {
+            breakLabels.push_back(endLabel);
+            continueLabels.push_back(updateLabel);
             generate(node->fourth);
+            breakLabels.pop_back();
+            continueLabels.pop_back();
         }
+
+        instructions.push_back({
+            IROpcode::LABEL,
+            "",
+            "",
+            "",
+            updateLabel
+        });
 
         // Update
         if (node->third)

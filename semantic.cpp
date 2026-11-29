@@ -373,7 +373,28 @@ void SemanticAnalyzer::analyzeFunction(ASTNode* node)
         );
     }
 
+    declaredLabels.clear();
+    usedLabels.clear();
+
     analyzeNode(node->left);
+
+    for (const auto& used : usedLabels)
+    {
+        bool found = false;
+        for (const auto& decl : declaredLabels)
+        {
+            if (used == decl)
+            {
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+        {
+            std::cerr << "Semantic error: label '" << used << "' used but not defined.\n";
+            ++errorCount;
+        }
+    }
 
     exitScope();
 
@@ -644,7 +665,32 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
                 ++errorCount;
             }
 
+            loopDepth++;
             analyzeNode(node->right);
+            loopDepth--;
+
+            break;
+        }
+
+        case NodeType::DO_WHILE:
+        {
+            loopDepth++;
+            analyzeNode(node->right);
+            loopDepth--;
+
+            Type conditionType = evaluateNodeType(node->left);
+
+            if (!isBooleanCompatible(conditionType) &&
+                conditionType != Type::UNKNOWN &&
+                conditionType != Type::TYPE_ERROR)
+            {
+                std::cerr
+                    << "Type error: condition of 'do-while' must be bool or int, but got "
+                    << typeToString(conditionType)
+                    << ".\n";
+
+                ++errorCount;
+            }
 
             break;
         }
@@ -653,7 +699,28 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
         {
             enterScope();
 
-            analyzeNode(node->left);
+            declaredLabels.clear();
+    usedLabels.clear();
+
+    analyzeNode(node->left);
+
+    for (const auto& used : usedLabels)
+    {
+        bool found = false;
+        for (const auto& decl : declaredLabels)
+        {
+            if (used == decl)
+            {
+                found = true;
+                break;
+            }
+        }
+        if (!found)
+        {
+            std::cerr << "Semantic error: label '" << used << "' used but not defined.\n";
+            ++errorCount;
+        }
+    }
 
             if (node->right)
             {
@@ -673,10 +740,86 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
             }
 
             analyzeNode(node->third);
+            loopDepth++;
             analyzeNode(node->fourth);
+            loopDepth--;
 
             exitScope();
 
+            break;
+        }
+
+        case NodeType::BREAK:
+        {
+            if (loopDepth == 0 && switchDepth == 0)
+            {
+                std::cerr << "Semantic error: 'break' statement not within a loop or switch.\n";
+                ++errorCount;
+            }
+            break;
+        }
+
+        case NodeType::CONTINUE:
+        {
+            if (loopDepth == 0)
+            {
+                std::cerr << "Semantic error: 'continue' statement not within a loop.\n";
+                ++errorCount;
+            }
+            break;
+        }
+
+        case NodeType::SWITCH:
+        {
+            Type switchType = evaluateNodeType(node->left);
+            if (switchType != Type::INT && switchType != Type::CHAR &&
+                switchType != Type::UNKNOWN && switchType != Type::TYPE_ERROR)
+            {
+                std::cerr << "Type error: switch quantity not an integer.\n";
+                ++errorCount;
+            }
+
+            switchDepth++;
+            for (ASTNode* child : node->children)
+            {
+                if (!child) continue;
+                if (child->type == NodeType::CASE)
+                {
+                    Type caseType = evaluateNodeType(child->left);
+                    if (caseType != Type::INT && caseType != Type::CHAR &&
+                        caseType != Type::UNKNOWN && caseType != Type::TYPE_ERROR)
+                    {
+                        std::cerr << "Type error: case label does not reduce to an integer.\n";
+                        ++errorCount;
+                    }
+                }
+                for (ASTNode* stmt : child->children)
+                {
+                    analyzeNode(stmt);
+                }
+            }
+            switchDepth--;
+            break;
+        }
+
+        case NodeType::GOTO:
+        {
+            usedLabels.push_back(node->value);
+            break;
+        }
+
+        case NodeType::LABEL_STMT:
+        {
+            for (const auto& lbl : declaredLabels)
+            {
+                if (lbl == node->value)
+                {
+                    std::cerr << "Semantic error: duplicate label '" << node->value << "'.\n";
+                    ++errorCount;
+                    break;
+                }
+            }
+            declaredLabels.push_back(node->value);
             break;
         }
 

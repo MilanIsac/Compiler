@@ -24,7 +24,14 @@ bool Lexer::isKeyword(const std::string& str)
         "void",
         "bool",
         "true",
-        "false"
+        "false",
+        "do",
+        "break",
+        "continue",
+        "switch",
+        "case",
+        "default",
+        "goto"
     };
 
     return keywords.find(str) != keywords.end();
@@ -359,7 +366,8 @@ Token Lexer::nextToken()
 
     // Delimiters
     if (ch == ';' || ch == ',' || ch == '(' || ch == ')' ||
-        ch == '{' || ch == '}' || ch == '[' || ch == ']')
+        ch == '{' || ch == '}' || ch == '[' || ch == ']' ||
+        ch == ':')
     {
         advance();
         return {TokenType::DELIMITER, std::string(1, ch), line};

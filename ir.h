@@ -88,6 +88,9 @@ private:
     int labelCounter;
 
     std::vector<IRInstruction> instructions;
+    std::vector<std::string> breakLabels;
+    std::vector<std::string> continueLabels;
+    std::string currentFuncName;
 
     std::string newTemp();
     std::string newLabel();
