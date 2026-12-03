@@ -705,6 +705,13 @@ static bool eliminateDeadCode(
         {
             usedVars.insert(inst.operand2);
         }
+
+        // COPY_OBJECT keeps its destination address in result.
+        if (inst.opcode == IROpcode::COPY_OBJECT &&
+            !inst.result.empty())
+        {
+            usedVars.insert(inst.result);
+        }
     }
 
 
@@ -746,6 +753,8 @@ static bool eliminateDeadCode(
 
         if (inst.opcode == IROpcode::ARG ||
             inst.opcode == IROpcode::CALL ||
+            inst.opcode == IROpcode::CALL_INDIRECT ||
+            inst.opcode == IROpcode::COPY_OBJECT ||
             inst.opcode == IROpcode::STORE)
         {
             newIR.push_back(inst);

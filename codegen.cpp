@@ -618,7 +618,7 @@ void CodeGenerator::emitPointerAddress(
         else
         {
             int offset = getOffset(inst.operand2);
-            out << "    mov rcx, QWORD PTR [rbp"
+            out << "    movsx rcx, DWORD PTR [rbp"
                 << offset
                 << "]\n";
             out << "    add rax, rcx\n";
@@ -649,6 +649,23 @@ void CodeGenerator::emitObjectCopy(
 
     if (size <= 0)
         return;
+
+    // Dynamic copy: result and operand1 hold addresses.
+    if (inst.label == "ptr")
+    {
+        int destinationOffset = getOffset(inst.result);
+        int sourceOffset = getOffset(inst.operand1);
+
+        out << "    mov rdi, QWORD PTR [rbp"
+            << destinationOffset
+            << "]\n";
+        out << "    mov rsi, QWORD PTR [rbp"
+            << sourceOffset
+            << "]\n";
+        out << "    mov rcx, " << size << "\n";
+        out << "    rep movsb\n";
+        return;
+    }
 
     int destinationOffset = 0;
     int sourceOffset = 0;
@@ -682,6 +699,14 @@ void CodeGenerator::emitCast(
     bool targetPointer =
         inst.operand2.find('*') != string::npos;
 
+    // A pointer converted to a 64-bit integer (long / unsigned long)
+    // must keep all 64 bits so that converting it back to a pointer
+    // still yields the original address.
+    bool targetWide =
+        targetPointer ||
+        inst.operand2.find("long") != string::npos ||
+        inst.operand2.find("double") != string::npos;
+
     bool sourcePointer =
         pointerVars.count(inst.operand1);
 
@@ -701,7 +726,7 @@ void CodeGenerator::emitCast(
                 << "]\n";
         }
 
-        if (targetPointer)
+        if (targetWide)
         {
             out << "    mov QWORD PTR [rbp"
                 << resultOffset

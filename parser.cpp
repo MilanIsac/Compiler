@@ -1618,6 +1618,7 @@ bool Parser::isTypeKeyword(const Token& token) const
            token.value == "float" ||
            token.value == "double" ||
            token.value == "unsigned" ||
+           token.value == "signed" ||
            token.value == "long" ||
            token.value == "short" ||
            token.value == "const";
@@ -1641,7 +1642,8 @@ std::string Parser::parseTypeSpec()
     std::string prefix;
     while (peek().type == TokenType::KEYWORD &&
            (peek().value == "const" || peek().value == "unsigned" ||
-            peek().value == "long" || peek().value == "short"))
+            peek().value == "signed" || peek().value == "long" ||
+            peek().value == "short"))
     {
         if (!prefix.empty()) prefix += " ";
         prefix += advance().value;

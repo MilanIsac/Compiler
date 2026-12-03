@@ -38,6 +38,7 @@ bool Lexer::isKeyword(const std::string& str)
         "typedef",
         "sizeof",
         "unsigned",
+        "signed",
         "long",
         "short",
         "const"

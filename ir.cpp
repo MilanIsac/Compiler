@@ -1216,6 +1216,38 @@ void IRGenerator::generate(ASTNode* node)
             return;
 
         // ----------------------------------------------------
+        // Whole struct / union assignment through any lvalue:
+        //
+        //     a = b;
+        //     s.inner = t;
+        //     arr[i] = s;
+        //     *p = s;
+        // ----------------------------------------------------
+        if (node->isAggregate && node->right)
+        {
+            int size = node->size > 0 ? node->size : 4;
+
+            std::string destination =
+                generateLValueAddress(node->left);
+
+            std::string source =
+                generateLValueAddress(node->right);
+
+            if (!destination.empty() && !source.empty())
+            {
+                instructions.push_back({
+                    IROpcode::COPY_OBJECT,
+                    destination,
+                    source,
+                    std::to_string(size),
+                    "ptr"
+                });
+
+                return;
+            }
+        }
+
+        // ----------------------------------------------------
         // Array element / struct member assignment.
         // ----------------------------------------------------
         if (node->left->type == NodeType::ARRAY_ACCESS ||
@@ -1239,27 +1271,6 @@ void IRGenerator::generate(ASTNode* node)
                 address,
                 value,
                 loadWidthForType(widthType)
-            });
-
-            return;
-        }
-
-        // ----------------------------------------------------
-        // Whole struct / union assignment.
-        // ----------------------------------------------------
-        if (node->isAggregate && node->left->type == NodeType::IDENTIFIER)
-        {
-            std::string source =
-                node->right ? generateExpression(node->right) : "";
-
-            int size = node->size > 0 ? node->size : 4;
-
-            instructions.push_back({
-                IROpcode::COPY_OBJECT,
-                node->left->value,
-                source,
-                std::to_string(size),
-                ""
             });
 
             return;

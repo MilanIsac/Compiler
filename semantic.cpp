@@ -158,8 +158,10 @@ bool SemanticAnalyzer::isNumericType(Type type)
 
 bool SemanticAnalyzer::isBooleanCompatible(Type type)
 {
-    return type == Type::BOOL ||
-           type == Type::INT;
+    // Any scalar value can be used as a condition in C: integers,
+    // characters, enums, floating point values and pointers.
+    return isNumericType(type) ||
+           type == Type::POINTER;
 }
 
 // ============================================================
@@ -761,6 +763,89 @@ void SemanticAnalyzer::annotateArrayInitializer(
     }
 }
 
+// ============================================================
+// Evaluate an integer constant expression.
+//
+// Used for enum values such as:
+//
+//     enum E { N = -3, P = 1 << 4 };
+// ============================================================
+
+bool SemanticAnalyzer::evaluateConstantInt(
+    ASTNode* node,
+    long long& value)
+{
+    if (!node)
+        return false;
+
+    if (node->type == NodeType::NUMBER)
+    {
+        try
+        {
+            value = std::stoll(node->value);
+            return true;
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    if (node->type == NodeType::IDENTIFIER)
+    {
+        auto it = enumConstants.find(node->value);
+
+        if (it != enumConstants.end())
+        {
+            value = it->second;
+            return true;
+        }
+
+        return false;
+    }
+
+    if (node->type == NodeType::CAST)
+    {
+        return evaluateConstantInt(node->left, value);
+    }
+
+    if (node->type == NodeType::LOGICAL_NOT)
+    {
+        long long operand = 0;
+
+        if (!evaluateConstantInt(node->left, operand))
+            return false;
+
+        value = operand == 0 ? 1 : 0;
+        return true;
+    }
+
+    if (node->type != NodeType::BINARY_OP)
+        return false;
+
+    long long left = 0;
+    long long right = 0;
+
+    if (!evaluateConstantInt(node->left, left) ||
+        !evaluateConstantInt(node->right, right))
+    {
+        return false;
+    }
+
+    if (node->value == "+")  { value = left + right; return true; }
+    if (node->value == "-")  { value = left - right; return true; }
+    if (node->value == "*")  { value = left * right; return true; }
+    if (node->value == "/")  { if (right == 0) return false; value = left / right; return true; }
+    if (node->value == "%")  { if (right == 0) return false; value = left % right; return true; }
+    if (node->value == "<<") { value = left << right; return true; }
+    if (node->value == ">>") { value = left >> right; return true; }
+    if (node->value == "&")  { value = left & right; return true; }
+    if (node->value == "|")  { value = left | right; return true; }
+    if (node->value == "^")  { value = left ^ right; return true; }
+
+    return false;
+}
+
 void SemanticAnalyzer::registerEnumDefinition(ASTNode* node)
 {
     if (!node)
@@ -777,33 +862,17 @@ void SemanticAnalyzer::registerEnumDefinition(ASTNode* node)
 
         if (item->right)
         {
-            if (item->right->type == NodeType::NUMBER)
-            {
-                try
-                {
-                    value = std::stoll(item->right->value);
-                }
-                catch (...)
-                {
-                    value = nextValue;
-                }
-            }
-            else if (item->right->type == NodeType::IDENTIFIER)
-            {
-                auto it = enumConstants.find(item->right->value);
+            long long explicitValue = 0;
 
-                if (it != enumConstants.end())
-                    value = it->second;
-            }
+            if (evaluateConstantInt(item->right, explicitValue))
+                value = explicitValue;
         }
 
         enumConstants[item->value] = value;
 
-        if (item->right && item->right->type == NodeType::NUMBER)
-        {
-            // Keep the parser's explicit value.
-        }
-        else if (!item->right || item->right->type != NodeType::NUMBER)
+        if (!item->right ||
+            item->right->type != NodeType::NUMBER ||
+            item->right->value != std::to_string(value))
         {
             freeAST(item->right);
             item->right = new ASTNode(NodeType::NUMBER, std::to_string(value));
@@ -1462,6 +1531,18 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
                     ++errorCount;
                 }
 
+                // A struct/union member or array element assignment
+                // is a whole-object copy, not a scalar store.
+                if (isAggregateType(node->left->inferredType))
+                {
+                    node->isAggregate = true;
+                    node->size =
+                        node->left->size > 0
+                            ? node->left->size
+                            : typeSize(node->left->inferredType);
+                    node->elementSize = node->size;
+                }
+
                 break;
             }
 
@@ -1485,6 +1566,18 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
                         << ".\n";
 
                     ++errorCount;
+                }
+
+                if (isAggregateType(node->left->inferredType))
+                {
+                    node->isAggregate = true;
+                    node->size =
+                        node->left->size > 0
+                            ? node->left->size
+                            : node->left->elementSize > 0
+                                  ? node->left->elementSize
+                                  : typeSize(node->left->inferredType);
+                    node->elementSize = node->size;
                 }
 
                 break;

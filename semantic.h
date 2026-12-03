@@ -120,6 +120,7 @@ private:
     void collectTypes(const std::vector<ASTNode*>& statements);
     void registerStructDefinition(ASTNode* node);
     void registerEnumDefinition(ASTNode* node);
+    bool evaluateConstantInt(ASTNode* node, long long& value);
     void registerTypedef(ASTNode* node);
 
     std::string resolveTypeName(const std::string& typeStr) const;
