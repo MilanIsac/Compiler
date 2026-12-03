@@ -24,15 +24,93 @@ SemanticAnalyzer::SemanticAnalyzer()
 
 Type SemanticAnalyzer::stringToType(const std::string& str)
 {
-    if (str == "int")    return Type::INT;
-    if (str == "bool")   return Type::BOOL;
-    if (str == "string") return Type::STRING;
-    if (str == "void")   return Type::VOID;
-    if (str == "char")   return Type::CHAR;
-    if (str == "float")  return Type::FLOAT;
-    if (str == "double") return Type::DOUBLE;
-    if (!str.empty() && str.back() == '*') return Type::POINTER;
-    if (str == "pointer") return Type::POINTER;
+    if (str.empty())
+        return Type::UNKNOWN;
+
+    // Function pointer type, e.g. "int(*)".
+    if (str.find("(*)") != std::string::npos)
+        return Type::POINTER;
+
+    // Any pointer type.
+    if (str.find('*') != std::string::npos)
+        return Type::POINTER;
+
+    if (str == "pointer")
+        return Type::POINTER;
+
+    if (str.rfind("struct", 0) == 0)
+        return Type::STRUCT;
+
+    if (str.rfind("union", 0) == 0)
+        return Type::UNION;
+
+    if (str.rfind("enum", 0) == 0)
+        return Type::ENUM;
+
+    // --------------------------------------------------------
+    // Base type of a declaration with type modifiers:
+    //
+    //     const int        -> INT
+    //     unsigned int     -> INT
+    //     unsigned long    -> INT
+    //     const char       -> CHAR
+    // --------------------------------------------------------
+    std::string reduced = str;
+    reduced.erase(
+        std::remove_if(reduced.begin(), reduced.end(), [](unsigned char c)
+        {
+            return c == '*' || c == '(' || c == ')';
+        }),
+        reduced.end());
+
+    std::vector<std::string> words;
+    std::string current;
+
+    for (char c : reduced)
+    {
+        if (c == ' ')
+        {
+            if (!current.empty())
+            {
+                words.push_back(current);
+                current.clear();
+            }
+        }
+        else
+        {
+            current.push_back(c);
+        }
+    }
+
+    if (!current.empty())
+        words.push_back(current);
+
+    for (const std::string& word : words)
+    {
+        if (word == "char")   return Type::CHAR;
+        if (word == "double") return Type::DOUBLE;
+        if (word == "float")  return Type::FLOAT;
+        if (word == "bool")   return Type::BOOL;
+        if (word == "string") return Type::STRING;
+        if (word == "void")   return Type::VOID;
+        if (word == "struct") return Type::STRUCT;
+        if (word == "union")  return Type::UNION;
+        if (word == "enum")   return Type::ENUM;
+    }
+
+    for (const std::string& word : words)
+    {
+        if (word == "int" ||
+            word == "long" ||
+            word == "short" ||
+            word == "unsigned" ||
+            word == "signed" ||
+            word == "const")
+        {
+            return Type::INT;
+        }
+    }
+
     return Type::UNKNOWN;
 }
 
@@ -52,6 +130,10 @@ std::string SemanticAnalyzer::typeToString(Type t)
         case Type::FLOAT:      return "float";
         case Type::DOUBLE:     return "double";
         case Type::POINTER:    return "pointer";
+        case Type::STRUCT:     return "struct";
+        case Type::UNION:      return "union";
+        case Type::ENUM:       return "enum";
+        case Type::FUNCTION:   return "function";
         default:               return "unknown";
     }
 }
@@ -65,7 +147,9 @@ bool SemanticAnalyzer::isNumericType(Type type)
     return type == Type::INT ||
            type == Type::CHAR ||
            type == Type::FLOAT ||
-           type == Type::DOUBLE;
+           type == Type::DOUBLE ||
+           type == Type::ENUM ||
+           type == Type::BOOL;
 }
 
 // ============================================================
@@ -95,8 +179,35 @@ bool SemanticAnalyzer::areTypesCompatible(Type expected, Type actual)
         return true;
     }
 
-    // char -> int promotion
-    if (expected == Type::INT && actual == Type::CHAR)
+    // Integer / enum / bool conversions (assignment context).
+    if (isNumericType(expected) && isNumericType(actual))
+    {
+        return true;
+    }
+
+    // Enum values behave like integers.
+    if ((expected == Type::ENUM && isNumericType(actual)) ||
+        (actual == Type::ENUM && isNumericType(expected)))
+    {
+        return true;
+    }
+
+    // Pointer to pointer, or null/integer constant to pointer.
+    if (expected == Type::POINTER &&
+        (actual == Type::POINTER || actual == Type::INT))
+    {
+        return true;
+    }
+
+    if (actual == Type::POINTER && expected == Type::INT)
+    {
+        return true;
+    }
+
+    // Struct/union assignment is validated using the full type
+    // string in the declaration/assignment handlers.
+    if ((expected == Type::STRUCT && actual == Type::STRUCT) ||
+        (expected == Type::UNION && actual == Type::UNION))
     {
         return true;
     }
@@ -127,7 +238,11 @@ bool SemanticAnalyzer::declareVariable(
     bool isArray,
     int arraySize,
     const std::string& typeStr,
-    Type pointsTo)
+    Type pointsTo,
+    const std::vector<int>& dims,
+    int elementSize,
+    bool isAggregate,
+    int objectSize)
 {
     if (scopes.empty())
         return false;
@@ -152,6 +267,10 @@ bool SemanticAnalyzer::declareVariable(
     info.isPointer = (type == Type::POINTER);
     info.typeStr = typeStr.empty() ? typeToString(type) : typeStr;
     info.pointsTo = pointsTo;
+    info.dims = dims;
+    info.elementSize = elementSize;
+    info.isAggregate = isAggregate;
+    info.objectSize = objectSize;
 
     currentScope[name] = info;
     return true;
@@ -178,6 +297,607 @@ Type SemanticAnalyzer::lookupVariable(const std::string& name)
 }
 
 // ============================================================
+// Type helpers for user-defined types
+// ============================================================
+
+std::string SemanticAnalyzer::resolveTypeName(const std::string& typeStr) const
+{
+    auto it = typedefAliases.find(typeStr);
+
+    if (it != typedefAliases.end())
+        return it->second;
+
+    return typeStr;
+}
+
+std::string SemanticAnalyzer::stripPointers(const std::string& typeStr) const
+{
+    std::string result = typeStr;
+
+    // Remove function pointer suffix.
+    size_t fn = result.find("(*)");
+    if (fn != std::string::npos)
+    {
+        result.erase(fn);
+    }
+
+    while (!result.empty() && result.back() == '*')
+    {
+        result.pop_back();
+    }
+
+    return result;
+}
+
+std::string SemanticAnalyzer::pointeeType(const std::string& typeStr) const
+{
+    std::string result = typeStr;
+
+    size_t fn = result.find("(*)");
+    if (fn != std::string::npos)
+    {
+        return result.substr(0, fn);
+    }
+
+    if (!result.empty() && result.back() == '*')
+    {
+        result.pop_back();
+    }
+
+    return result;
+}
+
+int SemanticAnalyzer::typeSize(const std::string& typeStr) const
+{
+    if (typeStr.empty())
+        return 4;
+
+    if (typeStr.find("(*)") != std::string::npos ||
+        typeStr.find('*') != std::string::npos)
+    {
+        return 8;
+    }
+
+    std::string base = stripPointers(typeStr);
+
+    if (base.rfind("struct ", 0) == 0 ||
+        base.rfind("union ", 0) == 0)
+    {
+        std::string tag = base.substr(base.find(' ') + 1);
+        auto it = structTable.find(tag);
+
+        if (it != structTable.end())
+            return it->second.size;
+
+        return 0;
+    }
+
+    if (base.rfind("enum ", 0) == 0)
+        return 4;
+
+    Type type = stringToType(base);
+
+    if (type == Type::CHAR)
+        return 1;
+
+    if (type == Type::DOUBLE)
+        return 8;
+
+    if (type == Type::FLOAT)
+        return 4;
+
+    if (type == Type::BOOL)
+        return 4;
+
+    if (type == Type::POINTER)
+        return 8;
+
+    if (type == Type::VOID)
+        return 0;
+
+    if (base.find("short") != std::string::npos)
+        return 2;
+
+    if (base.find("long") != std::string::npos)
+        return 8;
+
+    return 4;
+}
+
+int SemanticAnalyzer::typeAlignment(const std::string& typeStr) const
+{
+    std::string base = stripPointers(typeStr);
+
+    if (typeStr.find('*') != std::string::npos ||
+        typeStr.find("(*)") != std::string::npos)
+    {
+        return 8;
+    }
+
+    if (base.rfind("struct ", 0) == 0 ||
+        base.rfind("union ", 0) == 0)
+    {
+        std::string tag = base.substr(base.find(' ') + 1);
+        auto it = structTable.find(tag);
+
+        if (it != structTable.end())
+            return std::max(1, it->second.alignment);
+    }
+
+    if (base.rfind("enum ", 0) == 0)
+        return 4;
+
+    int size = typeSize(typeStr);
+
+    if (size <= 0)
+        return 1;
+
+    if (size > 8)
+        return 8;
+
+    return size;
+}
+
+const FieldInfo* SemanticAnalyzer::findField(
+    const std::string& structType,
+    const std::string& member) const
+{
+    std::string base = stripPointers(structType);
+
+    if (base.rfind("struct ", 0) == 0 ||
+        base.rfind("union ", 0) == 0)
+    {
+        base = base.substr(base.find(' ') + 1);
+    }
+
+    auto it = structTable.find(base);
+
+    if (it == structTable.end())
+        return nullptr;
+
+    auto fieldIt = it->second.fieldIndex.find(member);
+
+    if (fieldIt == it->second.fieldIndex.end())
+        return nullptr;
+
+    return &it->second.fields[fieldIt->second];
+}
+
+bool SemanticAnalyzer::isPointerType(const std::string& typeStr) const
+{
+    return typeStr.find('*') != std::string::npos;
+}
+
+bool SemanticAnalyzer::isAggregateType(const std::string& typeStr) const
+{
+    if (isPointerType(typeStr))
+        return false;
+
+    std::string base = stripPointers(typeStr);
+
+    if (base.rfind("struct ", 0) == 0 ||
+        base.rfind("union ", 0) == 0)
+    {
+        return true;
+    }
+
+    return false;
+}
+
+std::string SemanticAnalyzer::baseTypeString(const std::string& typeStr) const
+{
+    std::string base = pointeeType(typeStr);
+
+    // Strip any remaining pointer markers.
+    while (!base.empty() && base.back() == '*')
+        base.pop_back();
+
+    return base;
+}
+
+// ============================================================
+// Register user-defined types
+// ============================================================
+
+void SemanticAnalyzer::registerStructDefinition(ASTNode* node)
+{
+    if (!node)
+        return;
+
+    StructInfo info;
+    info.name = node->value;
+    info.isUnion = (node->type == NodeType::UNION_DECL);
+
+    int runningOffset = 0;
+    int maxSize = 0;
+
+    for (ASTNode* field : node->children)
+    {
+        if (!field || !field->left)
+            continue;
+
+        FieldInfo fieldInfo;
+        fieldInfo.name = field->left->value;
+
+        if (field->type == NodeType::ARRAY_DECL)
+        {
+            fieldInfo.typeStr = field->value;
+            fieldInfo.isArray = true;
+
+            std::vector<int> dims = field->dims;
+
+            if (dims.empty() && field->right)
+            {
+                try
+                {
+                    dims.push_back(std::stoi(field->right->value));
+                }
+                catch (...)
+                {
+                    dims.push_back(0);
+                }
+
+                for (ASTNode* dimension : field->children)
+                {
+                    int value = 0;
+
+                    try
+                    {
+                        value = std::stoi(dimension->value);
+                    }
+                    catch (...)
+                    {
+                        value = 0;
+                    }
+
+                    dims.push_back(value);
+                }
+            }
+
+            int total = 1;
+
+            for (int value : dims)
+            {
+                fieldInfo.dims.push_back(value);
+
+                if (value > 0)
+                    total *= value;
+            }
+
+            int elementSize = typeSize(fieldInfo.typeStr);
+            fieldInfo.size = total * elementSize;
+        }
+        else
+        {
+            fieldInfo.typeStr = field->value;
+            fieldInfo.size = typeSize(fieldInfo.typeStr);
+        }
+
+        if (fieldInfo.size <= 0)
+        {
+            std::cerr
+                << "Semantic error: field '"
+                << fieldInfo.name
+                << "' has incomplete or void type '"
+                << fieldInfo.typeStr
+                << "'.\n";
+
+            ++errorCount;
+            fieldInfo.size = 4;
+        }
+
+        int alignment = typeAlignment(fieldInfo.typeStr);
+
+        if (info.isUnion)
+        {
+            fieldInfo.offset = 0;
+            maxSize = std::max(maxSize, fieldInfo.size);
+        }
+        else
+        {
+            runningOffset = (runningOffset + alignment - 1) &
+                            ~(alignment - 1);
+
+            fieldInfo.offset = runningOffset;
+            runningOffset += fieldInfo.size;
+        }
+
+        info.alignment = std::max(info.alignment, alignment);
+        info.fieldIndex[fieldInfo.name] = info.fields.size();
+        info.fields.push_back(fieldInfo);
+    }
+
+    if (info.isUnion)
+    {
+        info.size = maxSize;
+    }
+    else
+    {
+        int align = std::max(1, info.alignment);
+        info.size = (runningOffset + align - 1) & ~(align - 1);
+    }
+
+    structTable[info.name] = info;
+}
+
+// ============================================================
+// Initializer layout annotations
+// ============================================================
+
+void SemanticAnalyzer::annotateStructInitializer(
+    ASTNode* list,
+    const std::string& typeStr,
+    int baseOffset)
+{
+    if (!list || list->type != NodeType::INIT_LIST)
+        return;
+
+    std::string base = stripPointers(typeStr);
+
+    if (base.rfind("struct ", 0) == 0 ||
+        base.rfind("union ", 0) == 0)
+    {
+        base = base.substr(base.find(' ') + 1);
+    }
+
+    auto it = structTable.find(base);
+
+    if (it == structTable.end())
+        return;
+
+    for (size_t i = 0;
+         i < list->children.size() &&
+         i < it->second.fields.size();
+         ++i)
+    {
+        ASTNode* child = list->children[i];
+
+        if (!child)
+            continue;
+
+        const FieldInfo& field = it->second.fields[i];
+        int offset = baseOffset + field.offset;
+        std::string fieldType = resolveTypeName(field.typeStr);
+
+        if (child->type == NodeType::INIT_LIST &&
+            isAggregateType(fieldType))
+        {
+            annotateStructInitializer(child, fieldType, offset);
+        }
+        else if (child->type == NodeType::INIT_LIST &&
+                 field.isArray)
+        {
+            annotateArrayInitializer(
+                child,
+                fieldType,
+                typeSize(fieldType),
+                field.dims,
+                0,
+                offset);
+        }
+        else
+        {
+            evaluateNodeType(child);
+            child->memberOffset = offset;
+            child->memberType = fieldType;
+        }
+    }
+}
+
+void SemanticAnalyzer::annotateArrayInitializer(
+    ASTNode* list,
+    const std::string& elementType,
+    int elementSize,
+    const std::vector<int>& dims,
+    size_t dimIndex,
+    int baseOffset)
+{
+    if (!list || list->type != NodeType::INIT_LIST)
+        return;
+
+    // More than one dimension remains: nested braces group
+    // sub-arrays.  Flat initializers are handled below.
+    if (dimIndex + 1 < dims.size())
+    {
+        bool nested = false;
+
+        for (ASTNode* child : list->children)
+        {
+            if (child && child->type == NodeType::INIT_LIST)
+            {
+                nested = true;
+                break;
+            }
+        }
+
+        if (nested)
+        {
+            int subSize = elementSize;
+
+            for (size_t j = dimIndex + 1; j < dims.size(); ++j)
+                subSize *= dims[j];
+
+            for (size_t i = 0; i < list->children.size(); ++i)
+            {
+                ASTNode* child = list->children[i];
+
+                if (!child || child->type != NodeType::INIT_LIST)
+                    continue;
+
+                annotateArrayInitializer(
+                    child,
+                    elementType,
+                    elementSize,
+                    dims,
+                    dimIndex + 1,
+                    baseOffset + static_cast<int>(i) * subSize);
+            }
+
+            return;
+        }
+    }
+
+    bool aggregate = isAggregateType(elementType);
+
+    for (size_t i = 0; i < list->children.size(); ++i)
+    {
+        ASTNode* child = list->children[i];
+
+        if (!child)
+            continue;
+
+        int offset = baseOffset + static_cast<int>(i) * elementSize;
+
+        if (aggregate && child->type == NodeType::INIT_LIST)
+        {
+            annotateStructInitializer(child, elementType, offset);
+        }
+        else
+        {
+            evaluateNodeType(child);
+            child->memberOffset = offset;
+            child->memberType = elementType;
+        }
+    }
+}
+
+void SemanticAnalyzer::registerEnumDefinition(ASTNode* node)
+{
+    if (!node)
+        return;
+
+    long long nextValue = 0;
+
+    for (ASTNode* item : node->children)
+    {
+        if (!item)
+            continue;
+
+        long long value = nextValue;
+
+        if (item->right)
+        {
+            if (item->right->type == NodeType::NUMBER)
+            {
+                try
+                {
+                    value = std::stoll(item->right->value);
+                }
+                catch (...)
+                {
+                    value = nextValue;
+                }
+            }
+            else if (item->right->type == NodeType::IDENTIFIER)
+            {
+                auto it = enumConstants.find(item->right->value);
+
+                if (it != enumConstants.end())
+                    value = it->second;
+            }
+        }
+
+        enumConstants[item->value] = value;
+
+        if (item->right && item->right->type == NodeType::NUMBER)
+        {
+            // Keep the parser's explicit value.
+        }
+        else if (!item->right || item->right->type != NodeType::NUMBER)
+        {
+            freeAST(item->right);
+            item->right = new ASTNode(NodeType::NUMBER, std::to_string(value));
+        }
+
+        nextValue = value + 1;
+    }
+}
+
+void SemanticAnalyzer::registerTypedef(ASTNode* node)
+{
+    if (!node)
+        return;
+
+    if (node->left)
+    {
+        if (node->left->type == NodeType::STRUCT_DECL ||
+            node->left->type == NodeType::UNION_DECL)
+        {
+            registerStructDefinition(node->left);
+        }
+        else if (node->left->type == NodeType::ENUM_DECL)
+        {
+            registerEnumDefinition(node->left);
+        }
+    }
+
+    typedefAliases[node->value] = node->inferredType;
+}
+
+void SemanticAnalyzer::registerLocalTypes(ASTNode* node)
+{
+    if (!node)
+        return;
+
+    if (node->type == NodeType::STRUCT_DECL ||
+        node->type == NodeType::UNION_DECL)
+    {
+        registerStructDefinition(node);
+
+        if (node->left)
+            registerLocalTypes(node->left);
+
+        return;
+    }
+
+    if (node->type == NodeType::ENUM_DECL)
+    {
+        registerEnumDefinition(node);
+
+        if (node->left)
+            registerLocalTypes(node->left);
+
+        return;
+    }
+
+    if (node->type == NodeType::TYPEDEF_DECL)
+    {
+        registerTypedef(node);
+
+        if (node->left)
+            registerLocalTypes(node->left);
+
+        return;
+    }
+
+    if (node->type == NodeType::FUNCTION)
+    {
+        registerLocalTypes(node->left);
+        return;
+    }
+
+    if (node->type == NodeType::BLOCK)
+    {
+        for (ASTNode* child : node->children)
+        {
+            registerLocalTypes(child);
+        }
+    }
+}
+
+void SemanticAnalyzer::collectTypes(const std::vector<ASTNode*>& statements)
+{
+    structTable.clear();
+    typedefAliases.clear();
+    enumConstants.clear();
+
+    for (ASTNode* node : statements)
+    {
+        registerLocalTypes(node);
+    }
+}
+
+// ============================================================
 // Analyze program
 // ============================================================
 
@@ -194,10 +914,18 @@ bool SemanticAnalyzer::analyze(const std::vector<ASTNode*>& statements)
     scopes.clear();
     scopes.push_back({});
 
-    // 1. Collect all function signatures first (allows mutual recursion)
+    loopDepth = 0;
+    switchDepth = 0;
+    declaredLabels.clear();
+    usedLabels.clear();
+
+    // 1. Collect all user-defined types (struct/union/enum/typedef)
+    collectTypes(statements);
+
+    // 2. Collect all function signatures first (allows mutual recursion)
     collectFunctions(statements);
 
-    // 2. Analyze all top-level statements / function definitions
+    // 3. Analyze all top-level statements / function definitions
     for (ASTNode* statement : statements)
     {
         analyzeNode(statement);
@@ -423,6 +1151,41 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
             break;
         }
 
+        // --------------------------------------------------------
+        // Type definitions / declarations.
+        //
+        // The definitions themselves were registered in the
+        // collectTypes() pass.  Any variables declared together
+        // with the definition (``struct Point { ... } p;``) are
+        // analyzed here.
+        // --------------------------------------------------------
+        case NodeType::STRUCT_DECL:
+        case NodeType::UNION_DECL:
+        case NodeType::ENUM_DECL:
+        {
+            if (node->left)
+            {
+                if (node->left->type == NodeType::BLOCK)
+                {
+                    for (ASTNode* child : node->left->children)
+                    {
+                        analyzeNode(child);
+                    }
+                }
+                else
+                {
+                    analyzeNode(node->left);
+                }
+            }
+
+            break;
+        }
+
+        case NodeType::TYPEDEF_DECL:
+        {
+            break;
+        }
+
         case NodeType::VAR_DECL:
         {
             if (!node->left)
@@ -432,13 +1195,17 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
 
             std::string variableName = node->left->value;
             std::string declaredTypeStr = node->value.empty() ? "int" : node->value;
+            declaredTypeStr = resolveTypeName(declaredTypeStr);
+
+            bool isFunctionPointer =
+                declaredTypeStr.find("(*)") != std::string::npos;
+
             Type declaredType = stringToType(declaredTypeStr);
             Type pointsTo = Type::UNKNOWN;
+
             if (declaredType == Type::POINTER)
             {
-                std::string base = declaredTypeStr;
-                while (!base.empty() && base.back() == '*')
-                    base.pop_back();
+                std::string base = baseTypeString(declaredTypeStr);
                 pointsTo = stringToType(base);
             }
 
@@ -453,13 +1220,62 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
                 break;
             }
 
-            declareVariable(variableName, declaredType, false, 0, declaredTypeStr, pointsTo);
+            bool aggregate = isAggregateType(declaredTypeStr);
+            int objectSize = aggregate ? typeSize(declaredTypeStr) : 0;
+
+            node->size = objectSize;
+            node->isAggregate = aggregate;
+            node->elementSize = 4;
+
+            declareVariable(
+                variableName,
+                declaredType,
+                false,
+                0,
+                declaredTypeStr,
+                pointsTo,
+                {},
+                4,
+                aggregate,
+                objectSize);
 
             if (node->right)
             {
                 Type actualType = evaluateNodeType(node->right);
 
-                if (!areTypesCompatible(declaredType, actualType))
+                if (aggregate)
+                {
+                    if (node->right->inferredType != declaredTypeStr &&
+                        !node->right->inferredType.empty())
+                    {
+                        std::cerr
+                            << "Type error: cannot initialize "
+                            << declaredTypeStr
+                            << " variable '"
+                            << variableName
+                            << "' with "
+                            << node->right->inferredType
+                            << ".\n";
+
+                        ++errorCount;
+                    }
+                }
+                else if (isFunctionPointer)
+                {
+                    // A function name or another function pointer is
+                    // accepted for a function-pointer variable.
+                    if (actualType != Type::POINTER &&
+                        actualType != Type::TYPE_ERROR)
+                    {
+                        std::cerr
+                            << "Type error: function-pointer variable '"
+                            << variableName
+                            << "' must be initialized with a function.\n";
+
+                        ++errorCount;
+                    }
+                }
+                else if (!areTypesCompatible(declaredType, actualType))
                 {
                     std::cerr
                         << "Type error: cannot assign "
@@ -474,6 +1290,21 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
                 }
             }
 
+            // ----------------------------------------------------
+            // Aggregate initializer:  struct P p = {1, 2};
+            // ----------------------------------------------------
+            if (node->third &&
+                node->third->type == NodeType::INIT_LIST)
+            {
+                if (aggregate)
+                {
+                    annotateStructInitializer(
+                        node->third,
+                        declaredTypeStr,
+                        0);
+                }
+            }
+
             break;
         }
 
@@ -483,18 +1314,66 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
                 break;
 
             std::string arrayName = node->left->value;
-            Type elementType = stringToType(
-                node->value.empty() ? "int" : node->value);
+            std::string elementTypeStr =
+                resolveTypeName(node->value.empty() ? "int" : node->value);
+            Type elementType = stringToType(elementTypeStr);
 
-            int size = 0;
+            std::vector<int> dims = node->dims;
 
-            try
+            if (dims.empty())
             {
-                size = std::stoi(node->right->value);
+                for (ASTNode* dimension : node->children)
+                {
+                    int value = 0;
+
+                    if (dimension)
+                    {
+                        try
+                        {
+                            value = std::stoi(dimension->value);
+                        }
+                        catch (...)
+                        {
+                            value = 0;
+                        }
+                    }
+
+                    dims.push_back(value);
+                }
             }
-            catch (...)
+
+            if (dims.empty())
             {
-                size = 0;
+                try
+                {
+                    dims.push_back(std::stoi(node->right->value));
+                }
+                catch (...)
+                {
+                    dims.push_back(0);
+                }
+            }
+
+            // Infer the outermost dimension from the initializer:
+            //     int a[] = {1, 2, 3};
+            if (dims[0] <= 0 && node->third &&
+                node->third->type == NodeType::INIT_LIST)
+            {
+                dims[0] = static_cast<int>(node->third->children.size());
+                node->right->value = std::to_string(dims[0]);
+            }
+
+            int total = 1;
+
+            for (int dimension : dims)
+            {
+                if (dimension <= 0)
+                {
+                    total = 0;
+                    break;
+                }
+
+                total *= dimension;
             }
 
             if (elementType == Type::VOID)
@@ -507,7 +1386,7 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
                 break;
             }
 
-            if (size <= 0)
+            if (total <= 0)
             {
                 std::cerr
                     << "Semantic error: array '"
@@ -517,11 +1396,35 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
                 break;
             }
 
+            int elementSize = typeSize(elementTypeStr);
+
+            node->dims = dims;
+            node->elementSize = elementSize;
+            node->size = total * elementSize;
+
             declareVariable(
                 arrayName,
                 elementType,
                 true,
-                size);
+                total,
+                elementTypeStr,
+                Type::UNKNOWN,
+                dims,
+                elementSize,
+                false,
+                total * elementSize);
+
+            if (node->third &&
+                node->third->type == NodeType::INIT_LIST)
+            {
+                annotateArrayInitializer(
+                    node->third,
+                    elementTypeStr,
+                    elementSize,
+                    dims,
+                    0,
+                    0);
+            }
 
             break;
         }
@@ -533,9 +1436,13 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
                 break;
             }
 
-            // Array element assignment:
+            // Array element / struct member assignment:
             //     arr[i] = value;
-            if (node->left->type == NodeType::ARRAY_ACCESS)
+            //     s.x = value;
+            //     p->x = value;
+            if (node->left->type == NodeType::ARRAY_ACCESS ||
+                node->left->type == NodeType::MEMBER_ACCESS ||
+                node->left->type == NodeType::PTR_MEMBER_ACCESS)
             {
                 Type elementType =
                     evaluateNodeType(node->left);
@@ -548,7 +1455,7 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
                     std::cerr
                         << "Type error: cannot assign "
                         << typeToString(actualType)
-                        << " to array element of type "
+                        << " to lvalue of type "
                         << typeToString(elementType)
                         << ".\n";
 
@@ -585,7 +1492,8 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
 
             std::string variableName = node->left->value;
 
-            Type variableType = lookupVariable(variableName);
+            SymbolInfo symbol = lookupSymbol(variableName);
+            Type variableType = symbol.type;
 
             if (variableType == Type::UNKNOWN)
             {
@@ -606,7 +1514,15 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
 
             Type actualType = evaluateNodeType(node->right);
 
-            if (!areTypesCompatible(variableType, actualType))
+            if (symbol.isAggregate)
+            {
+                // Whole struct/union assignment is lowered to a
+                // byte-wise object copy in IR generation.
+                node->isAggregate = true;
+                node->size = symbol.objectSize;
+                node->elementSize = symbol.objectSize;
+            }
+            else if (!areTypesCompatible(variableType, actualType))
             {
                 std::cerr
                     << "Type error: cannot assign "
@@ -939,49 +1855,344 @@ Type SemanticAnalyzer::evaluateNodeType(ASTNode* node)
 
         case NodeType::ARRAY_ACCESS:
         {
-            SymbolInfo info =
-                lookupSymbol(node->value);
+            std::string elementTypeStr = "int";
 
-            if (info.type == Type::UNKNOWN)
+            // ----------------------------------------------------
+            // a[i]  /  matrix[i][j]
+            // ----------------------------------------------------
+            if (!node->value.empty())
             {
-                std::cerr
-                    << "Semantic error: array '"
-                    << node->value
-                    << "' used before declaration.\n";
-                ++errorCount;
-                return Type::UNKNOWN;
+                SymbolInfo info =
+                    lookupSymbol(node->value);
+
+                if (info.type == Type::UNKNOWN)
+                {
+                    std::cerr
+                        << "Semantic error: array '"
+                        << node->value
+                        << "' used before declaration.\n";
+                    ++errorCount;
+                    return Type::UNKNOWN;
+                }
+
+                if (info.isArray)
+                {
+                    elementTypeStr = info.typeStr;
+                    node->dims = info.dims;
+                    node->elementSize = info.elementSize;
+                }
+                else if (info.type == Type::POINTER)
+                {
+                    node->throughPointer = true;
+                    elementTypeStr = pointeeType(info.typeStr);
+                    node->elementSize = typeSize(elementTypeStr);
+                }
+                else
+                {
+                    std::cerr
+                        << "Semantic error: '"
+                        << node->value
+                        << "' is not an array or pointer.\n";
+                    ++errorCount;
+                    return Type::TYPE_ERROR;
+                }
+            }
+            // ----------------------------------------------------
+            // expression[i]  (pointer returned by a function, etc.)
+            // ----------------------------------------------------
+            else if (node->third)
+            {
+                Type baseType = evaluateNodeType(node->third);
+                std::string baseStr = node->third->inferredType;
+
+                // An array member such as b.nodes behaves like an
+                // array rather than a pointer.
+                if (!node->third->dims.empty())
+                {
+                    node->dims = node->third->dims;
+                    node->elementSize = node->third->elementSize;
+                }
+
+                if (!node->dims.empty())
+                {
+                    elementTypeStr = baseStr;
+                }
+                else
+                {
+                    node->throughPointer = true;
+
+                    if (baseType != Type::POINTER &&
+                        baseType != Type::UNKNOWN &&
+                        baseType != Type::TYPE_ERROR)
+                    {
+                        std::cerr
+                            << "Type error: subscripted value is not an array or pointer.\n";
+                        ++errorCount;
+                        return Type::TYPE_ERROR;
+                    }
+
+                    elementTypeStr = pointeeType(baseStr);
+                    node->elementSize = typeSize(elementTypeStr);
+                }
+            }
+            else
+            {
+                return Type::TYPE_ERROR;
             }
 
-            if (!info.isArray)
+            // Validate every index expression.
+            std::vector<ASTNode*> indices;
+
+            if (node->left)
+            {
+                indices.push_back(node->left);
+            }
+
+            for (ASTNode* index : node->children)
+            {
+                indices.push_back(index);
+            }
+
+            for (ASTNode* index : indices)
+            {
+                Type indexType = evaluateNodeType(index);
+
+                if (indexType != Type::INT &&
+                    indexType != Type::CHAR &&
+                    indexType != Type::ENUM &&
+                    indexType != Type::UNKNOWN &&
+                    indexType != Type::TYPE_ERROR)
+                {
+                    std::cerr
+                        << "Type error: array index for '"
+                        << node->value
+                        << "' must be an integer.\n";
+                    ++errorCount;
+                    return Type::TYPE_ERROR;
+                }
+            }
+
+            elementTypeStr = resolveTypeName(elementTypeStr);
+
+            node->inferredType = elementTypeStr;
+            node->memberType = elementTypeStr;
+
+            // Size of the selected sub-object.  For a multi-
+            // dimensional array, a[i] still denotes an array.
+            int indexCount = node->left ? 1 : 0;
+            indexCount += static_cast<int>(node->children.size());
+
+            int objectSize = node->elementSize > 0
+                                 ? node->elementSize
+                                 : typeSize(elementTypeStr);
+
+            if (!node->dims.empty())
+            {
+                for (size_t i = static_cast<size_t>(indexCount);
+                     i < node->dims.size();
+                     ++i)
+                {
+                    objectSize *= node->dims[i];
+                }
+            }
+
+            node->size = objectSize;
+
+            return stringToType(elementTypeStr);
+        }
+
+        // --------------------------------------------------------
+        // sizeof(type) / sizeof expression
+        // --------------------------------------------------------
+        case NodeType::SIZEOF:
+        {
+            int size = 0;
+
+            if (node->left)
+            {
+                evaluateNodeType(node->left);
+
+                std::string typeStr = node->left->inferredType;
+
+                if (typeStr.empty())
+                    typeStr = "int";
+
+                size = typeSize(typeStr);
+
+                // Arrays and array members contribute their full
+                // object size rather than a single element.
+                if (node->left->type == NodeType::IDENTIFIER)
+                {
+                    SymbolInfo info = lookupSymbol(node->left->value);
+
+                    if (info.isArray || info.isAggregate)
+                        size = info.objectSize;
+                }
+                else if (node->left->type == NodeType::ARRAY_ACCESS ||
+                         node->left->type == NodeType::MEMBER_ACCESS ||
+                         node->left->type == NodeType::PTR_MEMBER_ACCESS)
+                {
+                    if (node->left->size > 0)
+                        size = node->left->size;
+                }
+            }
+            else
+            {
+                std::string typeStr = resolveTypeName(node->value);
+
+                if (typeStr.find('[') != std::string::npos)
+                {
+                    // Rare: sizeof of an array type string.
+                    typeStr = typeStr.substr(0, typeStr.find('['));
+                }
+
+                size = typeSize(typeStr);
+            }
+
+            if (size <= 0)
+                size = 4;
+
+            node->size = size;
+            node->inferredType = "int";
+
+            return Type::INT;
+        }
+
+        // --------------------------------------------------------
+        // Cast: (type) expression
+        // --------------------------------------------------------
+        case NodeType::CAST:
+        {
+            if (node->left)
+            {
+                evaluateNodeType(node->left);
+            }
+
+            std::string target = resolveTypeName(node->value);
+
+            node->inferredType = target;
+
+            return stringToType(target);
+        }
+
+        // --------------------------------------------------------
+        // Struct / union member access:  s.member
+        // --------------------------------------------------------
+        case NodeType::MEMBER_ACCESS:
+        {
+            if (!node->left)
+            {
+                return Type::TYPE_ERROR;
+            }
+
+            evaluateNodeType(node->left);
+
+            std::string baseStr = node->left->inferredType;
+
+            if (baseStr.empty() && node->left->type == NodeType::IDENTIFIER)
+            {
+                baseStr = lookupSymbol(node->left->value).typeStr;
+            }
+
+            if (isPointerType(baseStr))
+            {
+                std::cerr
+                    << "Type error: '"
+                    << node->left->value
+                    << "' is a pointer; use '->' instead of '.'.\n";
+                ++errorCount;
+                return Type::TYPE_ERROR;
+            }
+
+            const FieldInfo* field = findField(baseStr, node->value);
+
+            if (!field)
             {
                 std::cerr
                     << "Semantic error: '"
+                    << baseStr
+                    << "' has no member named '"
                     << node->value
-                    << "' is not an array.\n";
+                    << "'.\n";
                 ++errorCount;
                 return Type::TYPE_ERROR;
             }
 
-            Type indexType =
-                evaluateNodeType(node->left);
+            node->memberOffset = field->offset;
+            node->memberType = resolveTypeName(field->typeStr);
+            node->dims = field->dims;
+            node->elementSize = field->isArray
+                                    ? typeSize(node->memberType)
+                                    : field->size;
+            node->size = field->size;
+            node->inferredType = node->memberType;
 
-            if (indexType != Type::INT &&
-                indexType != Type::CHAR &&
-                indexType != Type::UNKNOWN &&
-                indexType != Type::TYPE_ERROR)
+            return stringToType(node->memberType);
+        }
+
+        // --------------------------------------------------------
+        // Struct / union member access through a pointer: p->member
+        // --------------------------------------------------------
+        case NodeType::PTR_MEMBER_ACCESS:
+        {
+            if (!node->left)
+            {
+                return Type::TYPE_ERROR;
+            }
+
+            Type baseType = evaluateNodeType(node->left);
+            std::string baseStr = node->left->inferredType;
+
+            if (baseStr.empty() && node->left->type == NodeType::IDENTIFIER)
+            {
+                baseStr = lookupSymbol(node->left->value).typeStr;
+            }
+
+            if (baseType != Type::POINTER &&
+                baseType != Type::UNKNOWN &&
+                baseType != Type::TYPE_ERROR)
             {
                 std::cerr
-                    << "Type error: array index for '"
-                    << node->value
-                    << "' must be an integer.\n";
+                    << "Type error: '->' requires a pointer operand.\n";
                 ++errorCount;
                 return Type::TYPE_ERROR;
             }
 
-            node->inferredType =
-                typeToString(info.type);
+            std::string pointee = pointeeType(baseStr);
+            const FieldInfo* field = findField(pointee, node->value);
 
-            return info.type;
+            if (!field)
+            {
+                std::cerr
+                    << "Semantic error: '"
+                    << pointee
+                    << "' has no member named '"
+                    << node->value
+                    << "'.\n";
+                ++errorCount;
+                return Type::TYPE_ERROR;
+            }
+
+            node->memberOffset = field->offset;
+            node->memberType = resolveTypeName(field->typeStr);
+            node->dims = field->dims;
+            node->elementSize = field->isArray
+                                    ? typeSize(node->memberType)
+                                    : field->size;
+            node->size = field->size;
+            node->inferredType = node->memberType;
+
+            return stringToType(node->memberType);
+        }
+
+        case NodeType::INIT_LIST:
+        {
+            for (ASTNode* child : node->children)
+            {
+                evaluateNodeType(child);
+            }
+
+            return Type::UNKNOWN;
         }
 
         case NodeType::ADDRESS_OF:
@@ -993,15 +2204,18 @@ Type SemanticAnalyzer::evaluateNodeType(ASTNode* node)
 
             if (node->left->type != NodeType::IDENTIFIER &&
                 node->left->type != NodeType::ARRAY_ACCESS &&
-                node->left->type != NodeType::DEREFERENCE)
+                node->left->type != NodeType::DEREFERENCE &&
+                node->left->type != NodeType::MEMBER_ACCESS &&
+                node->left->type != NodeType::PTR_MEMBER_ACCESS)
             {
                 std::cerr << "Semantic error: cannot take address of non-lvalue.\n";
                 ++errorCount;
                 return Type::TYPE_ERROR;
             }
 
-            Type innerType = evaluateNodeType(node->left);
-            node->inferredType = typeToString(innerType) + "*";
+            evaluateNodeType(node->left);
+
+            node->inferredType = node->left->inferredType + "*";
             return Type::POINTER;
         }
 
@@ -1021,25 +2235,87 @@ Type SemanticAnalyzer::evaluateNodeType(ASTNode* node)
                 return Type::TYPE_ERROR;
             }
 
-            Type pointedType = Type::INT;
+            std::string pointedTypeStr;
+
+            // Dereferencing a function pointer yields the function
+            // itself (the same address), not a memory load.
+            if (node->left->inferredType.find("(*)") != std::string::npos)
+            {
+                node->inferredType = node->left->inferredType;
+                return Type::POINTER;
+            }
+
             if (node->left->type == NodeType::IDENTIFIER)
             {
                 SymbolInfo info = lookupSymbol(node->left->value);
+
+                if (info.typeStr.find("(*)") != std::string::npos)
+                {
+                    node->inferredType = info.typeStr;
+                    return Type::POINTER;
+                }
+
                 if (info.pointsTo != Type::UNKNOWN)
                 {
-                    pointedType = info.pointsTo;
+                    pointedTypeStr = info.typeStr;
+
+                    if (isPointerType(pointedTypeStr))
+                        pointedTypeStr = pointeeType(pointedTypeStr);
                 }
             }
-            node->inferredType = typeToString(pointedType);
-            return pointedType;
+
+            if (pointedTypeStr.empty())
+            {
+                pointedTypeStr = pointeeType(node->left->inferredType);
+            }
+
+            if (pointedTypeStr.empty() ||
+                pointedTypeStr == "pointer")
+            {
+                pointedTypeStr = "int";
+            }
+
+            pointedTypeStr = resolveTypeName(pointedTypeStr);
+
+            node->inferredType = pointedTypeStr;
+            node->elementSize = typeSize(pointedTypeStr);
+
+            return stringToType(pointedTypeStr);
+        }
+
+        case NodeType::FUNCTION_REF:
+        {
+            node->inferredType = "fnptr";
+            return Type::POINTER;
         }
 
         case NodeType::IDENTIFIER:
         {
-            Type type = lookupVariable(node->value);
+            SymbolInfo symbol = lookupSymbol(node->value);
+            Type type = symbol.type;
 
             if (type == Type::UNKNOWN)
             {
+                // Enum constants behave like integer literals.
+                auto enumIt = enumConstants.find(node->value);
+
+                if (enumIt != enumConstants.end())
+                {
+                    node->type = NodeType::NUMBER;
+                    node->value = std::to_string(enumIt->second);
+                    node->inferredType = "int";
+                    return Type::INT;
+                }
+
+                // A function name used as a value decays to a
+                // function pointer.
+                if (functionTable.find(node->value) != functionTable.end())
+                {
+                    node->type = NodeType::FUNCTION_REF;
+                    node->inferredType = "fnptr";
+                    return Type::POINTER;
+                }
+
                 std::cerr
                     << "Semantic error: variable '"
                     << node->value
@@ -1051,7 +2327,18 @@ Type SemanticAnalyzer::evaluateNodeType(ASTNode* node)
                 return Type::UNKNOWN;
             }
 
-            node->inferredType = typeToString(type);
+            node->inferredType =
+                symbol.typeStr.empty()
+                    ? typeToString(type)
+                    : symbol.typeStr;
+
+            if (symbol.isArray || symbol.isAggregate)
+            {
+                node->size = symbol.objectSize;
+                node->elementSize = symbol.elementSize;
+                node->dims = symbol.dims;
+            }
+
             return type;
         }
 
@@ -1223,6 +2510,74 @@ Type SemanticAnalyzer::evaluateNodeType(ASTNode* node)
         case NodeType::CALL:
         {
             auto functionIt = functionTable.find(node->value);
+
+            // ----------------------------------------------------
+            // Indirect call through a function pointer:
+            //
+            //     fp(1, 2)
+            //     (*fp)(1, 2)
+            // ----------------------------------------------------
+            if (node->value.empty() ||
+                (functionIt == functionTable.end() &&
+                 !node->value.empty() &&
+                 (lookupSymbol(node->value).type == Type::POINTER ||
+                  lookupSymbol(node->value).type == Type::UNKNOWN)))
+            {
+                bool isVariable =
+                    !node->value.empty() &&
+                    lookupSymbol(node->value).type == Type::POINTER;
+
+                if (!isVariable && !node->left)
+                {
+                    std::cerr
+                        << "Semantic error: function '"
+                        << node->value
+                        << "' is not declared.\n";
+
+                    ++errorCount;
+
+                    for (ASTNode* argument : node->children)
+                    {
+                        evaluateNodeType(argument);
+                    }
+
+                    return Type::UNKNOWN;
+                }
+
+                node->indirectCall = true;
+
+                std::string pointerType;
+
+                if (isVariable)
+                {
+                    pointerType = lookupSymbol(node->value).typeStr;
+                }
+                else if (node->left)
+                {
+                    evaluateNodeType(node->left);
+                    pointerType = node->left->inferredType;
+                }
+
+                for (ASTNode* argument : node->children)
+                {
+                    evaluateNodeType(argument);
+                }
+
+                std::string returnTypeStr = "int";
+
+                size_t fnPos = pointerType.find("(*)");
+
+                if (fnPos != std::string::npos)
+                {
+                    returnTypeStr = pointerType.substr(0, fnPos);
+                }
+
+                returnTypeStr = resolveTypeName(returnTypeStr);
+
+                node->inferredType = returnTypeStr;
+
+                return stringToType(returnTypeStr);
+            }
 
             if (functionIt == functionTable.end())
             {

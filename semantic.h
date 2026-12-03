@@ -23,8 +23,40 @@ enum class Type : uint8_t
     FLOAT,
     DOUBLE,
     POINTER,
+    STRUCT,
+    UNION,
+    ENUM,
+    FUNCTION,
     UNKNOWN,
     TYPE_ERROR
+};
+
+// ============================================================
+// Struct / union member
+// ============================================================
+
+struct FieldInfo
+{
+    std::string name;
+    std::string typeStr = "int";
+    int offset = 0;
+    int size = 4;
+    bool isArray = false;
+    std::vector<int> dims;
+};
+
+// ============================================================
+// Struct / union layout
+// ============================================================
+
+struct StructInfo
+{
+    std::string name;
+    bool isUnion = false;
+    int size = 0;
+    int alignment = 1;
+    std::vector<FieldInfo> fields;
+    std::unordered_map<std::string, int> fieldIndex;
 };
 
 // ============================================================
@@ -39,12 +71,17 @@ struct SymbolInfo
     int arraySize = 0;
     bool isPointer = false;
     Type pointsTo = Type::UNKNOWN;
+    std::vector<int> dims;
+    int elementSize = 4;
+    bool isAggregate = false;
+    int objectSize = 0;
 };
 
 struct FunctionInfo
 {
     Type returnType = Type::INT;
     std::string returnTypeStr = "int";
+    std::string functionPointerType; // e.g. int(*) for function-pointer variables
 
     std::vector<std::string> parameterNames;
     std::vector<Type> parameterTypes;
@@ -69,6 +106,47 @@ private:
     // Function table
     // --------------------------------------------------------
     std::unordered_map<std::string, FunctionInfo> functionTable;
+
+    // --------------------------------------------------------
+    // User-defined types
+    // --------------------------------------------------------
+    std::unordered_map<std::string, StructInfo> structTable;
+    std::unordered_map<std::string, std::string> typedefAliases;
+    std::unordered_map<std::string, long long> enumConstants;
+
+    // --------------------------------------------------------
+    // Type handling
+    // --------------------------------------------------------
+    void collectTypes(const std::vector<ASTNode*>& statements);
+    void registerStructDefinition(ASTNode* node);
+    void registerEnumDefinition(ASTNode* node);
+    void registerTypedef(ASTNode* node);
+
+    std::string resolveTypeName(const std::string& typeStr) const;
+    std::string stripPointers(const std::string& typeStr) const;
+    std::string pointeeType(const std::string& typeStr) const;
+    int typeSize(const std::string& typeStr) const;
+    int typeAlignment(const std::string& typeStr) const;
+    bool isAggregateType(const std::string& typeStr) const;
+    bool isPointerType(const std::string& typeStr) const;
+
+    // Attach absolute member offsets to initializer leaves.
+    void annotateStructInitializer(
+        ASTNode* list,
+        const std::string& typeStr,
+        int baseOffset);
+    void annotateArrayInitializer(
+        ASTNode* list,
+        const std::string& elementType,
+        int elementSize,
+        const std::vector<int>& dims,
+        size_t dimIndex,
+        int baseOffset);
+    const FieldInfo* findField(
+        const std::string& structType,
+        const std::string& member) const;
+    std::string baseTypeString(const std::string& typeStr) const;
+    void registerLocalTypes(ASTNode* node);
 
     // --------------------------------------------------------
     // Current function state
@@ -101,7 +179,11 @@ private:
         bool isArray = false,
         int arraySize = 0,
         const std::string& typeStr = "",
-        Type pointsTo = Type::UNKNOWN
+        Type pointsTo = Type::UNKNOWN,
+        const std::vector<int>& dims = {},
+        int elementSize = 4,
+        bool isAggregate = false,
+        int objectSize = 0
     );
 
     SymbolInfo lookupSymbol(const std::string& name);

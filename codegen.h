@@ -64,6 +64,36 @@ private:
         const std::string& sourceRegister
     );
 
+    void emitLoad(
+        std::ostream& out,
+        const IRInstruction& inst
+    );
+
+    void emitStore(
+        std::ostream& out,
+        const IRInstruction& inst
+    );
+
+    void emitPointerAddress(
+        std::ostream& out,
+        const IRInstruction& inst
+    );
+
+    void emitObjectCopy(
+        std::ostream& out,
+        const IRInstruction& inst
+    );
+
+    void emitCast(
+        std::ostream& out,
+        const IRInstruction& inst
+    );
+
+    void emitFunctionAddress(
+        std::ostream& out,
+        const IRInstruction& inst
+    );
+
     void emitComparisonJump(
         std::ostream& out,
         IROpcode opcode,

@@ -5,6 +5,7 @@
 #include "ast.h"
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 class Parser
@@ -12,6 +13,8 @@ class Parser
 private:
     std::vector<Token> tokens;
     size_t pos;
+    std::unordered_map<std::string, std::string> typedefNames;
+    int anonymousTypeCounter;
 
     // ========================================================
     // Token helpers
@@ -57,6 +60,7 @@ private:
 
     ASTNode* varDeclaration();
     ASTNode* assignmentOrExpr();
+    ASTNode* parseInitializer();
 
     ASTNode* parseReturn();
     ASTNode* parseIf();
@@ -74,6 +78,11 @@ private:
     // ========================================================
 
     bool isTypeKeyword(const Token& token) const;
+    bool isTypeStart(const Token& token) const;
+    std::string parseTypeSpec();
+    ASTNode* parseStructOrUnion(bool isUnion, bool allowDeclarators = true);
+    ASTNode* parseEnum(bool allowDeclarators = true);
+    ASTNode* parseTypedef();
     ASTNode* parseFunction();
 
     // ========================================================

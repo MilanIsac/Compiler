@@ -43,7 +43,20 @@ enum class NodeType
     BLOCK,
 
     FUNCTION,
-    CALL
+    CALL,
+
+    // Reference to a function used as a value (function pointer).
+    FUNCTION_REF,
+
+    STRUCT_DECL,
+    UNION_DECL,
+    ENUM_DECL,
+    TYPEDEF_DECL,
+    SIZEOF,
+    CAST,
+    MEMBER_ACCESS,
+    PTR_MEMBER_ACCESS,
+    INIT_LIST
 };
 
 struct ASTNode
@@ -59,6 +72,30 @@ struct ASTNode
 
     std::vector<ASTNode*> children;
 
+    // --------------------------------------------------------
+    // Extra semantic metadata
+    //
+    // These fields are filled in by the semantic analyzer and
+    // consumed by IR generation:
+    //
+    // dims          -> array dimensions, outermost first
+    // size          -> object size / element size in bytes
+    // elementSize   -> size of one array element in bytes
+    // memberOffset  -> byte offset of a struct/union member
+    // memberType    -> declared type of a struct/union member
+    // isAggregate   -> true for struct/union variables
+    // indirectCall  -> true for calls through a function pointer
+    // throughPointer-> true when an array access goes through a pointer
+    // --------------------------------------------------------
+    std::vector<int> dims;
+    int size;
+    int elementSize;
+    int memberOffset;
+    std::string memberType;
+    bool isAggregate;
+    bool indirectCall;
+    bool throughPointer;
+
     ASTNode(NodeType t, const std::string& v = "")
         : type(t),
           value(v),
@@ -66,7 +103,13 @@ struct ASTNode
           left(nullptr),
           right(nullptr),
           third(nullptr),
-          fourth(nullptr)
+          fourth(nullptr),
+          size(0),
+          elementSize(0),
+          memberOffset(0),
+          isAggregate(false),
+          indirectCall(false),
+          throughPointer(false)
     {
     }
 };
@@ -96,6 +139,14 @@ inline ASTNode* cloneAST(const ASTNode* node)
 
     ASTNode* copy = new ASTNode(node->type, node->value);
     copy->inferredType = node->inferredType;
+    copy->dims = node->dims;
+    copy->size = node->size;
+    copy->elementSize = node->elementSize;
+    copy->memberOffset = node->memberOffset;
+    copy->memberType = node->memberType;
+    copy->isAggregate = node->isAggregate;
+    copy->indirectCall = node->indirectCall;
+    copy->throughPointer = node->throughPointer;
     copy->left = cloneAST(node->left);
     copy->right = cloneAST(node->right);
     copy->third = cloneAST(node->third);

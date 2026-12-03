@@ -11,7 +11,10 @@ enum class IROpcode {
 
     // Arrays / memory
     ARRAY_DECL,
+    ALLOC,
     ADDRESS,
+    PTR_ADDRESS,
+    COPY_OBJECT,
     LOAD,
     STORE,
 
@@ -56,6 +59,13 @@ enum class IROpcode {
     
     ARG,
     CALL,
+    CALL_INDIRECT,
+
+    // Address of a function (used for function pointers)
+    FUNC_ADDR,
+
+    // Explicit type conversion
+    CAST,
 
     RETURN,
     PHI,
@@ -96,6 +106,21 @@ private:
     std::string newLabel();
 
     std::string generateExpression(ASTNode* node);
+
+    // Compute the address of an lvalue (variable, array element,
+    // struct member or dereferenced pointer).
+    std::string generateLValueAddress(ASTNode* node);
+
+    void generateArrayInitializer(
+        ASTNode* node,
+        const std::string& baseName,
+        int elementSize
+    );
+
+    void generateStructInitializer(
+        ASTNode* node,
+        const std::string& baseName
+    );
 
     void generateCondition(
         ASTNode* node,

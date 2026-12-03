@@ -9,7 +9,8 @@
 
 Parser::Parser(std::vector<Token> tokens)
     : tokens(std::move(tokens)),
-      pos(0)
+      pos(0),
+      anonymousTypeCounter(0)
 {
 }
 
@@ -89,6 +90,8 @@ ASTNode* Parser::primary()
 {
     Token t = peek();
 
+    ASTNode* node = nullptr;
+
     // ============================================================
     // NUMBER
     // ============================================================
@@ -120,27 +123,76 @@ ASTNode* Parser::primary()
     }
 
     // ============================================================
-    // IDENTIFIER or FUNCTION CALL
+    // IDENTIFIER
     // ============================================================
 
     if (t.type == TokenType::IDENTIFIER)
     {
         advance();
+        node = new ASTNode(NodeType::IDENTIFIER, t.value);
+    }
 
-        std::string name = t.value;
+    // ============================================================
+    // Parenthesized expression / cast operand
+    // ============================================================
 
+    else if (match("("))
+    {
+        node = expression();
+
+        if (!match(")"))
+        {
+            std::cerr
+                << "Parser error [line "
+                << t.line
+                << "]: expected ')' after expression\n";
+        }
+    }
+    else
+    {
+        std::cerr
+            << "Parser error [line "
+            << t.line
+            << "]: unexpected token in primary: '"
+            << t.value
+            << "'\n";
+
+        advance();
+        return nullptr;
+    }
+
+    // ============================================================
+    // Postfix operators
+    //
+    //   f(...)          function call
+    //   a[...][...]     array access (one or more dimensions)
+    //   s.member        struct/union member access
+    //   p->member       struct/union member access through pointer
+    //   x++ / x--       postfix increment/decrement
+    // ============================================================
+
+    while (node)
+    {
         // --------------------------------------------------------
         // Function call
-        //
-        // example:
-        // add(10, 5)
         // --------------------------------------------------------
-
-        if (match("("))
+        if (check("("))
         {
-            ASTNode* call = new ASTNode(NodeType::CALL, name);
+            advance(); // '('
 
-            // Arguments
+            ASTNode* call = nullptr;
+
+            if (node->type == NodeType::IDENTIFIER)
+            {
+                call = new ASTNode(NodeType::CALL, node->value);
+                freeAST(node);
+            }
+            else
+            {
+                call = new ASTNode(NodeType::CALL, "");
+                call->left = node;
+            }
+
             if (!check(")"))
             {
                 while (true)
@@ -175,45 +227,108 @@ ASTNode* Parser::primary()
                 return nullptr;
             }
 
-            return call;
+            node = call;
+            continue;
         }
 
         // --------------------------------------------------------
-        // Array access
-        //
-        // Example:
-        //     arr[i]
+        // Array access (possibly multiple dimensions)
         // --------------------------------------------------------
-        if (match("["))
+        if (check("["))
         {
-            ASTNode* index = expression();
+            std::vector<ASTNode*> indices;
 
-            if (!match("]"))
+            while (match("["))
+            {
+                ASTNode* index = expression();
+
+                if (!match("]"))
+                {
+                    std::cerr
+                        << "Parser error [line "
+                        << t.line
+                        << "]: expected ']' after array index\n";
+                }
+
+                indices.push_back(index);
+            }
+
+            ASTNode* access = nullptr;
+
+            if (node->type == NodeType::IDENTIFIER)
+            {
+                access = new ASTNode(NodeType::ARRAY_ACCESS, node->value);
+                freeAST(node);
+            }
+            else
+            {
+                access = new ASTNode(NodeType::ARRAY_ACCESS, "");
+                access->third = node;
+            }
+
+            if (!indices.empty())
+            {
+                access->left = indices[0];
+
+                // indices[0] is owned through access->left.
+                for (size_t i = 1; i < indices.size(); ++i)
+                {
+                    access->children.push_back(indices[i]);
+                }
+            }
+
+            node = access;
+            continue;
+        }
+
+        // --------------------------------------------------------
+        // Struct / union member access
+        // --------------------------------------------------------
+        if (check(".") || check("->"))
+        {
+            bool throughPointer = check("->");
+            advance(); // '.' or '->'
+
+            if (peek().type != TokenType::IDENTIFIER)
             {
                 std::cerr
                     << "Parser error [line "
                     << t.line
-                    << "]: expected ']' after array index\n";
+                    << "]: expected member name after '"
+                    << (throughPointer ? "->" : ".")
+                    << "'\n";
+
+                freeAST(node);
+                return nullptr;
             }
 
-            ASTNode* access =
-                new ASTNode(NodeType::ARRAY_ACCESS, name);
+            std::string memberName = advance().value;
 
-            access->left = index;
-            return access;
+            ASTNode* member = new ASTNode(
+                throughPointer ? NodeType::PTR_MEMBER_ACCESS
+                               : NodeType::MEMBER_ACCESS,
+                memberName);
+
+            member->left = node;
+            node = member;
+            continue;
         }
 
         // --------------------------------------------------------
-        // Postfix ++
+        // Postfix increment / decrement
         // --------------------------------------------------------
-
-        if (match("++"))
+        if ((check("++") || check("--")) &&
+            node->type == NodeType::IDENTIFIER)
         {
+            std::string op = advance().value;
+
+            std::string mathOp = (op == "++") ? "+" : "-";
+
             ASTNode* binOp =
-                new ASTNode(NodeType::BINARY_OP, "+");
+                new ASTNode(NodeType::BINARY_OP, mathOp);
 
             binOp->left =
-                new ASTNode(NodeType::IDENTIFIER, name);
+                new ASTNode(NodeType::IDENTIFIER, node->value);
 
             binOp->right =
                 new ASTNode(NodeType::NUMBER, "1");
@@ -221,72 +336,17 @@ ASTNode* Parser::primary()
             ASTNode* assign =
                 new ASTNode(NodeType::ASSIGN, "=");
 
-            assign->left =
-                new ASTNode(NodeType::IDENTIFIER, name);
+            assign->left = node;
 
             assign->right = binOp;
 
             return assign;
         }
 
-        // --------------------------------------------------------
-        // Postfix --
-        // --------------------------------------------------------
-
-        if (match("--"))
-        {
-            ASTNode* binOp =
-                new ASTNode(NodeType::BINARY_OP, "-");
-
-            binOp->left =
-                new ASTNode(NodeType::IDENTIFIER, name);
-
-            binOp->right =
-                new ASTNode(NodeType::NUMBER, "1");
-
-            ASTNode* assign =
-                new ASTNode(NodeType::ASSIGN, "=");
-
-            assign->left =
-                new ASTNode(NodeType::IDENTIFIER, name);
-
-            assign->right = binOp;
-
-            return assign;
-        }
-
-        return new ASTNode(NodeType::IDENTIFIER, name);
+        break;
     }
 
-    // ============================================================
-    // Parenthesized expression
-    // ============================================================
-
-    if (match("("))
-    {
-        ASTNode* node = expression();
-
-        if (!match(")"))
-        {
-            std::cerr
-                << "Parser error [line "
-                << t.line
-                << "]: expected ')' after expression\n";
-        }
-
-        return node;
-    }
-
-    std::cerr
-        << "Parser error [line "
-        << t.line
-        << "]: unexpected token in primary: '"
-        << t.value
-        << "'\n";
-
-    advance();
-
-    return nullptr;
+    return node;
 }
 
 // ============================================================
@@ -297,6 +357,73 @@ ASTNode* Parser::primary()
 ASTNode* Parser::unary()
 {
     Token t = peek();
+
+    // ============================================================
+    // sizeof(type) / sizeof expression
+    // ============================================================
+
+    if (t.type == TokenType::KEYWORD && t.value == "sizeof")
+    {
+        advance(); // 'sizeof'
+
+        ASTNode* node = new ASTNode(NodeType::SIZEOF, "sizeof");
+
+        if (match("("))
+        {
+            if (isTypeStart(peek()))
+            {
+                node->value = parseTypeSpec();
+                node->inferredType = node->value;
+            }
+            else
+            {
+                node->left = expression();
+            }
+
+            if (!match(")"))
+            {
+                std::cerr
+                    << "Parser error [line "
+                    << t.line
+                    << "]: expected ')' after sizeof operand\n";
+            }
+        }
+        else
+        {
+            node->left = unary();
+        }
+
+        return node;
+    }
+
+    // ============================================================
+    // Cast expression: (type) expression
+    // ============================================================
+
+    if (check("(") &&
+        pos + 1 < tokens.size() &&
+        isTypeStart(tokens[pos + 1]))
+    {
+        advance(); // '('
+
+        std::string targetType = parseTypeSpec();
+
+        if (!match(")"))
+        {
+            std::cerr
+                << "Parser error [line "
+                << t.line
+                << "]: expected ')' after cast type\n";
+        }
+
+        ASTNode* operand = unary();
+
+        ASTNode* cast = new ASTNode(NodeType::CAST, targetType);
+        cast->left = operand;
+        cast->inferredType = targetType;
+
+        return cast;
+    }
 
     if (match("+"))
     {
@@ -626,13 +753,106 @@ ASTNode* Parser::expression()
 // varDeclaration: type IDENTIFIER ('=' expression)? ';'
 // ============================================================
 
+ASTNode* Parser::parseInitializer()
+{
+    if (!match("{"))
+    {
+        return expression();
+    }
+
+    ASTNode* list = new ASTNode(NodeType::INIT_LIST, "INIT_LIST");
+
+    while (!check("}") &&
+           !(peek().type == TokenType::UNKNOWN && peek().value.empty()))
+    {
+        if (check("{"))
+        {
+            list->children.push_back(parseInitializer());
+        }
+        else
+        {
+            list->children.push_back(expression());
+        }
+
+        if (!match(","))
+        {
+            break;
+        }
+    }
+
+    if (!match("}"))
+    {
+        std::cerr << "Parser error: expected '}' at end of initializer list\n";
+    }
+
+    return list;
+}
+
 ASTNode* Parser::varDeclaration()
 {
-    Token typeTok = advance();
-    std::string fullType = typeTok.value;
-    while (match("*"))
+    std::string fullType = parseTypeSpec();
+
+    // --------------------------------------------------------
+    // Function pointer:
+    //
+    //     int (*fp)(int, int) = add;
+    //     void (*callback)(int);
+    // --------------------------------------------------------
+    if (check("(") && pos + 1 < tokens.size() && tokens[pos + 1].value == "*")
     {
-        fullType += "*";
+        advance(); // '('
+        advance(); // '*'
+
+        if (peek().type != TokenType::IDENTIFIER)
+        {
+            std::cerr << "Parser error: expected function pointer name\n";
+            return nullptr;
+        }
+
+        std::string fpName = advance().value;
+
+        match(")"); // ')'
+
+        if (match("("))
+        {
+            int depth = 1;
+
+            while (depth > 0 &&
+                   !(peek().type == TokenType::UNKNOWN && peek().value.empty()))
+            {
+                if (check("("))
+                {
+                    ++depth;
+                }
+                else if (check(")"))
+                {
+                    --depth;
+                }
+
+                advance();
+            }
+        }
+
+        ASTNode* rhs = nullptr;
+
+        if (match("="))
+        {
+            if (check("{"))
+            {
+                rhs = parseInitializer();
+            }
+            else
+            {
+                rhs = expression();
+            }
+        }
+
+        match(";");
+
+        ASTNode* decl = new ASTNode(NodeType::VAR_DECL, fullType + "(*)");
+        decl->left = new ASTNode(NodeType::IDENTIFIER, fpName);
+        decl->right = rhs;
+        return decl;
     }
 
     Token idTok = peek();
@@ -651,54 +871,98 @@ ASTNode* Parser::varDeclaration()
     advance();
 
     // --------------------------------------------------------
-    // Array declaration: int arr[5];
+    // Array declaration:
+    //
+    //     int arr[5];
+    //     int matrix[2][3];
+    //     int values[3] = {1, 2, 3};
+    //     int inferred[] = {1, 2, 3};
     // --------------------------------------------------------
     if (match("["))
     {
-        Token sizeTok = peek();
+        std::vector<ASTNode*> dims;
+        std::vector<int> dimensionSizes;
 
-        if (sizeTok.type != TokenType::NUMBER)
+        do
         {
-            std::cerr
-                << "Parser error [line "
-                << sizeTok.line
-                << "]: array size must be an integer constant\n";
+            Token sizeTok = peek();
+            int dimension = 0;
 
-            return nullptr;
-        }
+            if (sizeTok.type == TokenType::NUMBER)
+            {
+                advance();
+                dimension = std::stoi(sizeTok.value);
+            }
+            else if (!check("]"))
+            {
+                std::cerr
+                    << "Parser error [line "
+                    << sizeTok.line
+                    << "]: array size must be an integer constant\n";
+                return nullptr;
+            }
 
-        advance();
+            if (!match("]"))
+            {
+                std::cerr
+                    << "Parser error [line "
+                    << sizeTok.line
+                    << "]: expected ']' after array size\n";
+            }
 
-        if (!match("]"))
+            dims.push_back(new ASTNode(NodeType::NUMBER, std::to_string(dimension)));
+            dimensionSizes.push_back(dimension);
+        } while (match("["));
+
+        ASTNode* initList = nullptr;
+
+        if (match("="))
         {
-            std::cerr
-                << "Parser error [line "
-                << sizeTok.line
-                << "]: expected ']' after array size\n";
+            if (check("{"))
+            {
+                initList = parseInitializer();
+            }
+            else
+            {
+                initList = new ASTNode(NodeType::INIT_LIST, "INIT_LIST");
+                initList->children.push_back(expression());
+            }
         }
 
         match(";");
 
-        ASTNode* decl =
-            new ASTNode(NodeType::ARRAY_DECL, fullType);
+        ASTNode* decl = new ASTNode(NodeType::ARRAY_DECL, fullType);
+        decl->left = new ASTNode(NodeType::IDENTIFIER, idTok.value);
+        decl->right = dims[0];
+        decl->third = initList;
+        decl->dims = dimensionSizes;
 
-        decl->left =
-            new ASTNode(NodeType::IDENTIFIER, idTok.value);
-
-        decl->right =
-            new ASTNode(NodeType::NUMBER, sizeTok.value);
+        // dims[0] is already owned through decl->right; the
+        // remaining dimensions are stored in children.
+        for (size_t i = 1; i < dims.size(); ++i)
+        {
+            decl->children.push_back(dims[i]);
+        }
 
         return decl;
     }
 
     // --------------------------------------------------------
-    // Normal scalar declaration
+    // Normal scalar / struct / union declaration
     // --------------------------------------------------------
     ASTNode* rhs = nullptr;
+    ASTNode* initList = nullptr;
 
     if (match("="))
     {
-        rhs = expression();
+        if (check("{"))
+        {
+            initList = parseInitializer();
+        }
+        else
+        {
+            rhs = expression();
+        }
     }
 
     match(";");
@@ -710,6 +974,7 @@ ASTNode* Parser::varDeclaration()
         new ASTNode(NodeType::IDENTIFIER, idTok.value);
 
     decl->right = rhs;
+    decl->third = initList;
 
     return decl;
 }
@@ -720,262 +985,85 @@ ASTNode* Parser::varDeclaration()
 
 ASTNode* Parser::assignmentOrExpr()
 {
-    // --------------------------------------------------------
-    // Pointer dereference assignment: *p = value; *p += value;
-    // --------------------------------------------------------
-    if (check("*"))
+    // Parse the left-hand side (also works for *p, a[i],
+    // matrix[i][j], s.member and p->member).
+    ASTNode* left = expression();
+
+    if (!left)
     {
-        advance(); // consume '*'
-        ASTNode* target = unary();
-        ASTNode* deref = new ASTNode(NodeType::DEREFERENCE, "*");
-        deref->left = target;
-
-        if (match("="))
-        {
-            ASTNode* rhs = expression();
-            match(";");
-
-            ASTNode* assign = new ASTNode(NodeType::ASSIGN, "=");
-            assign->left = deref;
-            assign->right = rhs;
-            return assign;
-        }
-
-        if (check("+=") || check("-=") ||
-            check("*=") || check("/=") ||
-            check("%="))
-        {
-            std::string opStr = advance().value;
-            char mathOp = opStr[0];
-
-            ASTNode* rhs = expression();
-            match(";");
-
-            ASTNode* binOp = new ASTNode(NodeType::BINARY_OP, std::string(1, mathOp));
-            binOp->left = cloneAST(deref);
-            binOp->right = rhs;
-
-            ASTNode* assign = new ASTNode(NodeType::ASSIGN, "=");
-            assign->left = deref;
-            assign->right = binOp;
-            return assign;
-        }
-
-        if (check("++") || check("--"))
-        {
-            std::string incOp = advance().value;
-            match(";");
-
-            std::string mathOp = (incOp == "++") ? "+" : "-";
-
-            ASTNode* binOp = new ASTNode(NodeType::BINARY_OP, mathOp);
-            binOp->left = cloneAST(deref);
-            binOp->right = new ASTNode(NodeType::NUMBER, "1");
-
-            ASTNode* assign = new ASTNode(NodeType::ASSIGN, "=");
-            assign->left = deref;
-            assign->right = binOp;
-            return assign;
-        }
-
         match(";");
-        return deref;
+        return nullptr;
     }
 
-    Token id = peek();
-
-    if (id.type == TokenType::IDENTIFIER)
+    // --------------------------------------------------------
+    // Simple assignment:  lvalue = expression;
+    // --------------------------------------------------------
+    if (match("="))
     {
-        Token next = peekNext();
+        ASTNode* rhs = expression();
+        match(";");
 
-        // --------------------------------------------------------
-        // Array element statement:
-        //     arr[i] = value;
-        //     arr[i] += value;
-        // --------------------------------------------------------
-        if (next.value == "[")
-        {
-            advance(); // identifier
-            advance(); // [
+        ASTNode* assign = new ASTNode(NodeType::ASSIGN, "=");
+        assign->left = left;
+        assign->right = rhs;
 
-            ASTNode* index = expression();
-
-            if (!match("]"))
-            {
-                std::cerr
-                    << "Parser error [line "
-                    << id.line
-                    << "]: expected ']' after array index\n";
-            }
-
-            ASTNode* access =
-                new ASTNode(NodeType::ARRAY_ACCESS, id.value);
-
-            access->left = index;
-
-            if (match("="))
-            {
-                ASTNode* rhs = expression();
-                match(";");
-
-                ASTNode* assign =
-                    new ASTNode(NodeType::ASSIGN, "=");
-
-                assign->left = access;
-                assign->right = rhs;
-
-                return assign;
-            }
-
-            if (check("+=") || check("-=") ||
-                check("*=") || check("/=") ||
-                check("%="))
-            {
-                std::string opStr = advance().value;
-                char mathOp = opStr[0];
-
-                ASTNode* rhs = expression();
-                match(";");
-
-                ASTNode* binOp =
-                    new ASTNode(
-                        NodeType::BINARY_OP,
-                        std::string(1, mathOp));
-
-                binOp->left = cloneAST(access);
-                binOp->right = rhs;
-
-                ASTNode* assign =
-                    new ASTNode(NodeType::ASSIGN, "=");
-
-                assign->left = access;
-                assign->right = binOp;
-
-                return assign;
-            }
-
-            if (check("++") || check("--"))
-            {
-                std::string incOp = advance().value;
-                match(";");
-
-                std::string mathOp = (incOp == "++") ? "+" : "-";
-
-                ASTNode* binOp =
-                    new ASTNode(NodeType::BINARY_OP, mathOp);
-
-                binOp->left = cloneAST(access);
-                binOp->right = new ASTNode(NodeType::NUMBER, "1");
-
-                ASTNode* assign =
-                    new ASTNode(NodeType::ASSIGN, "=");
-
-                assign->left = access;
-                assign->right = binOp;
-
-                return assign;
-            }
-
-            match(";");
-            return access;
-        }
-
-        // --------------------------------------------------------
-        // Normal variable assignment
-        // --------------------------------------------------------
-        if (next.value == "=")
-        {
-            advance();
-            advance();
-
-            ASTNode* rhs = expression();
-            match(";");
-
-            ASTNode* assign =
-                new ASTNode(NodeType::ASSIGN, "=");
-
-            assign->left =
-                new ASTNode(NodeType::IDENTIFIER, id.value);
-
-            assign->right = rhs;
-
-            return assign;
-        }
-
-        // --------------------------------------------------------
-        // Compound assignment
-        // --------------------------------------------------------
-        if (next.value == "+=" || next.value == "-=" ||
-            next.value == "*=" || next.value == "/=" ||
-            next.value == "%=")
-        {
-            advance();
-
-            std::string opStr = advance().value;
-            char mathOp = opStr[0];
-
-            ASTNode* rhs = expression();
-            match(";");
-
-            ASTNode* binOp =
-                new ASTNode(
-                    NodeType::BINARY_OP,
-                    std::string(1, mathOp));
-
-            binOp->left =
-                new ASTNode(NodeType::IDENTIFIER, id.value);
-
-            binOp->right = rhs;
-
-            ASTNode* assign =
-                new ASTNode(NodeType::ASSIGN, "=");
-
-            assign->left =
-                new ASTNode(NodeType::IDENTIFIER, id.value);
-
-            assign->right = binOp;
-
-            return assign;
-        }
-
-        // --------------------------------------------------------
-        // Post increment/decrement
-        // --------------------------------------------------------
-        if (next.value == "++" || next.value == "--")
-        {
-            advance();
-
-            std::string incOp = advance().value;
-            match(";");
-
-            std::string mathOp =
-                (incOp == "++") ? "+" : "-";
-
-            ASTNode* binOp =
-                new ASTNode(NodeType::BINARY_OP, mathOp);
-
-            binOp->left =
-                new ASTNode(NodeType::IDENTIFIER, id.value);
-
-            binOp->right =
-                new ASTNode(NodeType::NUMBER, "1");
-
-            ASTNode* assign =
-                new ASTNode(NodeType::ASSIGN, "=");
-
-            assign->left =
-                new ASTNode(NodeType::IDENTIFIER, id.value);
-
-            assign->right = binOp;
-
-            return assign;
-        }
+        return assign;
     }
 
-    ASTNode* expr = expression();
+    // --------------------------------------------------------
+    // Compound assignment:  lvalue += expression;
+    // --------------------------------------------------------
+    if (check("+=") || check("-=") ||
+        check("*=") || check("/=") ||
+        check("%="))
+    {
+        std::string opStr = advance().value;
+        char mathOp = opStr[0];
+
+        ASTNode* rhs = expression();
+        match(";");
+
+        ASTNode* binOp = new ASTNode(
+            NodeType::BINARY_OP,
+            std::string(1, mathOp));
+
+        binOp->left = cloneAST(left);
+        binOp->right = rhs;
+
+        ASTNode* assign = new ASTNode(NodeType::ASSIGN, "=");
+        assign->left = left;
+        assign->right = binOp;
+
+        return assign;
+    }
+
+    // --------------------------------------------------------
+    // Postfix ++ / -- as a statement.
+    //
+    // (Identifier x++ is already folded in primary(), but this
+    // also covers a[i]++, p->x++ and *p++.)
+    // --------------------------------------------------------
+    if (check("++") || check("--"))
+    {
+        std::string incOp = advance().value;
+        match(";");
+
+        std::string mathOp = (incOp == "++") ? "+" : "-";
+
+        ASTNode* binOp = new ASTNode(NodeType::BINARY_OP, mathOp);
+        binOp->left = cloneAST(left);
+        binOp->right = new ASTNode(NodeType::NUMBER, "1");
+
+        ASTNode* assign = new ASTNode(NodeType::ASSIGN, "=");
+        assign->left = left;
+        assign->right = binOp;
+
+        return assign;
+    }
+
     match(";");
 
-    return expr;
+    return left;
 }
 
 // ============================================================
@@ -1295,7 +1383,7 @@ ASTNode* Parser::parseFor()
     if (!check(";"))
     {
         Token t = peek();
-        if (isTypeKeyword(t))
+        if (isTypeStart(t))
         {
             init = varDeclaration(); // varDeclaration already consumes the ';'
         }
@@ -1447,21 +1535,32 @@ ASTNode* Parser::statement()
         {
             return parseReturn();
         }
+        if (t.value == "typedef")
+        {
+            return parseTypedef();
+        }
+        if (t.value == "enum" &&
+            ((pos + 1 < tokens.size() && tokens[pos + 1].value == "{") ||
+             (pos + 2 < tokens.size() && tokens[pos + 2].value == "{")))
+        {
+            return parseEnum();
+        }
+        if ((t.value == "struct" || t.value == "union") &&
+            ((pos + 1 < tokens.size() && tokens[pos + 1].value == "{") ||
+             (pos + 2 < tokens.size() && tokens[pos + 2].value == "{")))
+        {
+            return parseStructOrUnion(t.value == "union");
+        }
         if (t.value == "else")
         {
             std::cerr << "Parser error [line " << t.line << "]: unexpected 'else'\n";
             advance();
             return nullptr;
         }
-                if (isTypeKeyword(t))
+        if (isTypeStart(t))
         {
             size_t savedPos = pos;
-
-            advance(); // type
-            while (check("*"))
-            {
-                advance();
-            }
+            parseTypeSpec();
 
             if (peek().type == TokenType::IDENTIFIER)
             {
@@ -1478,6 +1577,11 @@ ASTNode* Parser::statement()
             pos = savedPos;
             return varDeclaration();
         }
+    }
+
+    if (isTypeStart(t))
+    {
+        return varDeclaration();
     }
 
     if (check("{"))
@@ -1512,7 +1616,426 @@ bool Parser::isTypeKeyword(const Token& token) const
            token.value == "void" ||
            token.value == "char" ||
            token.value == "float" ||
-           token.value == "double";
+           token.value == "double" ||
+           token.value == "unsigned" ||
+           token.value == "long" ||
+           token.value == "short" ||
+           token.value == "const";
+}
+
+bool Parser::isTypeStart(const Token& token) const
+{
+    if (isTypeKeyword(token))
+        return true;
+    if (token.type == TokenType::KEYWORD &&
+        (token.value == "struct" || token.value == "union" || token.value == "enum"))
+        return true;
+    if (token.type == TokenType::IDENTIFIER &&
+        typedefNames.find(token.value) != typedefNames.end())
+        return true;
+    return false;
+}
+
+std::string Parser::parseTypeSpec()
+{
+    std::string prefix;
+    while (peek().type == TokenType::KEYWORD &&
+           (peek().value == "const" || peek().value == "unsigned" ||
+            peek().value == "long" || peek().value == "short"))
+    {
+        if (!prefix.empty()) prefix += " ";
+        prefix += advance().value;
+    }
+
+    std::string base;
+    if (peek().type == TokenType::KEYWORD &&
+        (peek().value == "struct" || peek().value == "union" || peek().value == "enum"))
+    {
+        std::string kw = advance().value;
+        if (peek().type == TokenType::IDENTIFIER)
+        {
+            base = kw + " " + advance().value;
+        }
+        else
+        {
+            base = kw;
+        }
+    }
+    else if (peek().type == TokenType::IDENTIFIER &&
+             typedefNames.find(peek().value) != typedefNames.end())
+    {
+        base = typedefNames[advance().value];
+    }
+    else if (isTypeKeyword(peek()))
+    {
+        base = advance().value;
+    }
+    else if (!prefix.empty())
+    {
+        // e.g. "unsigned" or "long" alone -> default to int
+        base = "int";
+    }
+
+    std::string fullType = prefix.empty() ? base : (prefix + " " + base);
+    while (match("*"))
+    {
+        fullType += "*";
+    }
+    return fullType;
+}
+
+ASTNode* Parser::parseStructOrUnion(bool isUnion, bool allowDeclarators)
+{
+    advance(); // consume 'struct' or 'union'
+
+    std::string name;
+    if (peek().type == TokenType::IDENTIFIER)
+    {
+        name = advance().value;
+    }
+
+    if (name.empty())
+    {
+        name = "__anon_" +
+               std::string(isUnion ? "union" : "struct") +
+               "_" + std::to_string(++anonymousTypeCounter);
+    }
+
+    if (!match("{"))
+    {
+        std::cerr << "Parser error: expected '{' in struct/union definition\n";
+        return nullptr;
+    }
+
+    ASTNode* node = new ASTNode(
+        isUnion ? NodeType::UNION_DECL : NodeType::STRUCT_DECL,
+        name);
+
+    while (!check("}") &&
+           !(peek().type == TokenType::UNKNOWN && peek().value.empty()))
+    {
+        if (!isTypeStart(peek()))
+        {
+            std::cerr
+                << "Parser error [line "
+                << peek().line
+                << "]: expected field type in "
+                << (isUnion ? "union" : "struct")
+                << " '"
+                << name
+                << "'\n";
+
+            advance();
+            continue;
+        }
+
+        ASTNode* field = varDeclaration();
+
+        if (field)
+        {
+            node->children.push_back(field);
+        }
+        else
+        {
+            advance();
+        }
+    }
+
+    if (!match("}"))
+    {
+        std::cerr
+            << "Parser error: expected '}' at end of "
+            << (isUnion ? "union" : "struct")
+            << " definition\n";
+    }
+
+    // --------------------------------------------------------
+    // Optional declarators after the closing brace:
+    //
+    //     struct Point { int x; int y; } p;
+    // --------------------------------------------------------
+    if (allowDeclarators && peek().type == TokenType::IDENTIFIER)
+    {
+        ASTNode* declarations = new ASTNode(NodeType::BLOCK, "DECLARATIONS");
+
+        while (peek().type == TokenType::IDENTIFIER)
+        {
+            std::string pointerSuffix;
+
+            while (match("*"))
+            {
+                pointerSuffix += "*";
+            }
+
+            std::string declaratorName = advance().value;
+
+            ASTNode* decl = new ASTNode(
+                NodeType::VAR_DECL,
+                std::string(isUnion ? "union " : "struct ") +
+                    name + pointerSuffix);
+
+            decl->left = new ASTNode(NodeType::IDENTIFIER, declaratorName);
+
+            if (match("="))
+            {
+                if (check("{"))
+                {
+                    decl->third = parseInitializer();
+                }
+                else
+                {
+                    decl->right = expression();
+                }
+            }
+
+            declarations->children.push_back(decl);
+
+            if (!match(","))
+            {
+                break;
+            }
+        }
+
+        match(";");
+        node->left = declarations;
+    }
+    else if (allowDeclarators)
+    {
+        match(";");
+    }
+
+    return node;
+}
+
+ASTNode* Parser::parseEnum(bool allowDeclarators)
+{
+    advance(); // consume 'enum'
+
+    std::string name;
+    if (peek().type == TokenType::IDENTIFIER)
+    {
+        name = advance().value;
+    }
+
+    if (name.empty())
+    {
+        name = "__anon_enum_" + std::to_string(++anonymousTypeCounter);
+    }
+
+    if (!match("{"))
+    {
+        std::cerr << "Parser error: expected '{' in enum definition\n";
+        return nullptr;
+    }
+
+    ASTNode* node = new ASTNode(NodeType::ENUM_DECL, name);
+    int nextVal = 0;
+
+    while (!check("}") &&
+           !(peek().type == TokenType::UNKNOWN && peek().value.empty()))
+    {
+        if (peek().type != TokenType::IDENTIFIER)
+        {
+            advance();
+            continue;
+        }
+
+        std::string enumerator = advance().value;
+        ASTNode* item = new ASTNode(NodeType::VAR_DECL, enumerator);
+
+        if (match("="))
+        {
+            ASTNode* value = expression();
+            item->right = value;
+
+            if (value && value->type == NodeType::NUMBER)
+            {
+                nextVal = std::stoi(value->value) + 1;
+            }
+        }
+        else
+        {
+            item->right = new ASTNode(NodeType::NUMBER, std::to_string(nextVal++));
+        }
+
+        node->children.push_back(item);
+
+        match(",");
+    }
+
+    if (!match("}"))
+    {
+        std::cerr << "Parser error: expected '}' at end of enum definition\n";
+    }
+
+    if (allowDeclarators && peek().type == TokenType::IDENTIFIER)
+    {
+        ASTNode* declarations = new ASTNode(NodeType::BLOCK, "DECLARATIONS");
+
+        while (peek().type == TokenType::IDENTIFIER)
+        {
+            std::string pointerSuffix;
+
+            while (match("*"))
+            {
+                pointerSuffix += "*";
+            }
+
+            std::string declaratorName = advance().value;
+
+            ASTNode* decl = new ASTNode(
+                NodeType::VAR_DECL,
+                "enum " + name + pointerSuffix);
+
+            decl->left = new ASTNode(NodeType::IDENTIFIER, declaratorName);
+
+            if (match("="))
+            {
+                decl->right = expression();
+            }
+
+            declarations->children.push_back(decl);
+
+            if (!match(","))
+            {
+                break;
+            }
+        }
+
+        match(";");
+        node->left = declarations;
+    }
+    else if (allowDeclarators)
+    {
+        match(";");
+    }
+
+    return node;
+}
+
+ASTNode* Parser::parseTypedef()
+{
+    advance(); // consume 'typedef'
+
+    ASTNode* definition = nullptr;
+    std::string origType;
+
+    if (peek().type == TokenType::KEYWORD &&
+        (peek().value == "struct" ||
+         peek().value == "union" ||
+         peek().value == "enum"))
+    {
+        std::string kind = peek().value;
+        bool isDefinition = false;
+
+        // Look ahead for:  struct [tag] {
+        size_t look = pos + 1;
+
+        if (look < tokens.size() &&
+            tokens[look].type == TokenType::IDENTIFIER)
+        {
+            ++look;
+        }
+
+        if (look < tokens.size() && tokens[look].value == "{")
+        {
+            isDefinition = true;
+        }
+
+        if (isDefinition)
+        {
+            if (kind == "enum")
+            {
+                definition = parseEnum(false);
+            }
+            else
+            {
+                definition = parseStructOrUnion(kind == "union", false);
+            }
+
+            if (!definition)
+            {
+                return nullptr;
+            }
+
+            origType = kind + " " + definition->value;
+        }
+        else
+        {
+            origType = parseTypeSpec();
+        }
+    }
+    else
+    {
+        origType = parseTypeSpec();
+    }
+
+    // --------------------------------------------------------
+    // Function pointer typedef:
+    //
+    //     typedef int (*BinOp)(int, int);
+    // --------------------------------------------------------
+    if (check("(") &&
+        pos + 1 < tokens.size() &&
+        tokens[pos + 1].value == "*")
+    {
+        advance(); // '('
+        advance(); // '*'
+
+        if (peek().type != TokenType::IDENTIFIER)
+        {
+            std::cerr << "Parser error: expected identifier in typedef\n";
+            return nullptr;
+        }
+
+        std::string fpAlias = advance().value;
+
+        match(")"); // ')'
+
+        if (match("("))
+        {
+            int depth = 1;
+
+            while (depth > 0 &&
+                   !(peek().type == TokenType::UNKNOWN &&
+                     peek().value.empty()))
+            {
+                if (check("("))
+                    ++depth;
+                else if (check(")"))
+                    --depth;
+
+                advance();
+            }
+        }
+
+        match(";");
+
+        typedefNames[fpAlias] = origType + "(*)";
+
+        ASTNode* node = new ASTNode(NodeType::TYPEDEF_DECL, fpAlias);
+        node->inferredType = typedefNames[fpAlias];
+
+        return node;
+    }
+
+    if (peek().type != TokenType::IDENTIFIER)
+    {
+        std::cerr << "Parser error: expected identifier in typedef\n";
+        return nullptr;
+    }
+
+    std::string alias = advance().value;
+
+    match(";");
+
+    typedefNames[alias] = origType;
+
+    ASTNode* node = new ASTNode(NodeType::TYPEDEF_DECL, alias);
+    node->inferredType = origType;
+    node->left = definition;
+
+    return node;
 }
 
 
@@ -1531,12 +2054,7 @@ bool Parser::isTypeKeyword(const Token& token) const
 
 ASTNode* Parser::parseFunction()
 {
-    Token returnType = advance();
-    std::string fullReturnType = returnType.value;
-    while (match("*"))
-    {
-        fullReturnType += "*";
-    }
+    std::string fullReturnType = parseTypeSpec();
 
     Token name = peek();
 
@@ -1575,59 +2093,117 @@ ASTNode* Parser::parseFunction()
 
     if (!check(")"))
     {
-        while (true)
+        // Special case: f(void)
+        if (peek().type == TokenType::KEYWORD &&
+            peek().value == "void" &&
+            pos + 1 < tokens.size() &&
+            tokens[pos + 1].value == ")")
         {
-            Token paramType = peek();
-
-            if (!isTypeKeyword(paramType))
-            {
-                std::cerr
-                    << "Parser error [line "
-                    << paramType.line
-                    << "]: expected parameter type\n";
-
-                freeAST(function);
-                return nullptr;
-            }
-
             advance();
-            std::string fullParamType = paramType.value;
-            while (match("*"))
+        }
+        else
+        {
+            while (true)
             {
-                fullParamType += "*";
+                Token paramType = peek();
+
+                if (!isTypeStart(paramType))
+                {
+                    std::cerr
+                        << "Parser error [line "
+                        << paramType.line
+                        << "]: expected parameter type\n";
+
+                    freeAST(function);
+                    return nullptr;
+                }
+
+                std::string fullParamType = parseTypeSpec();
+
+                Token paramName = peek();
+
+                bool nameConsumed = false;
+
+                // --------------------------------------------
+                // Function pointer parameter:
+                //
+                //     int apply(int (*fn)(int, int), int a)
+                // --------------------------------------------
+                if (check("(") &&
+                    pos + 1 < tokens.size() &&
+                    tokens[pos + 1].value == "*")
+                {
+                    advance(); // '('
+                    advance(); // '*'
+
+                    if (peek().type != TokenType::IDENTIFIER)
+                    {
+                        std::cerr
+                            << "Parser error [line "
+                            << paramType.line
+                            << "]: expected parameter name\n";
+
+                        freeAST(function);
+                        return nullptr;
+                    }
+
+                    paramName = advance();
+                    nameConsumed = true;
+                    fullParamType += "(*)";
+
+                    match(")");
+
+                    if (match("("))
+                    {
+                        int depth = 1;
+
+                        while (depth > 0 &&
+                               !(peek().type == TokenType::UNKNOWN &&
+                                 peek().value.empty()))
+                        {
+                            if (check("("))
+                                ++depth;
+                            else if (check(")"))
+                                --depth;
+
+                            advance();
+                        }
+                    }
+                }
+
+                if (paramName.type != TokenType::IDENTIFIER)
+                {
+                    std::cerr
+                        << "Parser error [line "
+                        << paramName.line
+                        << "]: expected parameter name\n";
+
+                    freeAST(function);
+                    return nullptr;
+                }
+
+                if (!nameConsumed)
+                {
+                    advance();
+                }
+
+                ASTNode* parameter =
+                    new ASTNode(NodeType::IDENTIFIER, paramName.value);
+
+                // Parameter type is stored in the parameter's
+                // fourth field.
+                parameter->fourth =
+                    new ASTNode(NodeType::IDENTIFIER, fullParamType);
+
+                function->children.push_back(parameter);
+
+                if (match(","))
+                {
+                    continue;
+                }
+
+                break;
             }
-
-            Token paramName = peek();
-
-            if (paramName.type != TokenType::IDENTIFIER)
-            {
-                std::cerr
-                    << "Parser error [line "
-                    << paramName.line
-                    << "]: expected parameter name\n";
-
-                freeAST(function);
-                return nullptr;
-            }
-
-            advance();
-
-            ASTNode* parameter =
-                new ASTNode(NodeType::IDENTIFIER, paramName.value);
-
-            // Parameter type is stored in the parameter's
-            // fourth field.
-            parameter->fourth =
-                new ASTNode(NodeType::IDENTIFIER, fullParamType);
-
-            function->children.push_back(parameter);
-
-            if (match(","))
-            {
-                continue;
-            }
-
-            break;
         }
     }
 

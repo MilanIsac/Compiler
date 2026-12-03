@@ -31,7 +31,16 @@ bool Lexer::isKeyword(const std::string& str)
         "switch",
         "case",
         "default",
-        "goto"
+        "goto",
+        "struct",
+        "union",
+        "enum",
+        "typedef",
+        "sizeof",
+        "unsigned",
+        "long",
+        "short",
+        "const"
     };
 
     return keywords.find(str) != keywords.end();
@@ -347,7 +356,7 @@ Token Lexer::nextToken()
             twoChar == "&&" || twoChar == "||" || twoChar == "++" || twoChar == "--" ||
             twoChar == "+=" || twoChar == "-=" || twoChar == "*=" || twoChar == "/=" ||
             twoChar == "%=" || twoChar == "<<" || twoChar == ">>" || twoChar == "&=" ||
-            twoChar == "|=" || twoChar == "^=")
+            twoChar == "|=" || twoChar == "^=" || twoChar == "->")
         {
             advance();
             advance();
@@ -367,7 +376,7 @@ Token Lexer::nextToken()
     // Delimiters
     if (ch == ';' || ch == ',' || ch == '(' || ch == ')' ||
         ch == '{' || ch == '}' || ch == '[' || ch == ']' ||
-        ch == ':')
+        ch == ':' || ch == '.')
     {
         advance();
         return {TokenType::DELIMITER, std::string(1, ch), line};
