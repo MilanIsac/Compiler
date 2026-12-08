@@ -52,6 +52,9 @@ private:
     ASTNode* logicalAnd();
     ASTNode* logicalOr();
 
+    ASTNode* conditional();
+    ASTNode* assignmentExpression();
+
     ASTNode* expression();
 
     // ========================================================

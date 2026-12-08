@@ -414,6 +414,167 @@ std::string IRGenerator::generateExpression(ASTNode* node)
         return result;
     }
 
+    // --------------------------------------------------------
+    // Conditional (ternary) expression:  cond ? a : b
+    // --------------------------------------------------------
+    if (node->type == NodeType::TERNARY)
+    {
+        std::string result = newTemp();
+
+        std::string trueLabel = newLabel();
+        std::string falseLabel = newLabel();
+        std::string endLabel = newLabel();
+
+        generateCondition(node->left, trueLabel, falseLabel);
+
+        instructions.push_back({
+            IROpcode::LABEL,
+            "",
+            "",
+            "",
+            trueLabel
+        });
+
+        std::string trueValue =
+            node->right ? generateExpression(node->right) : "0";
+
+        instructions.push_back({
+            IROpcode::ASSIGN,
+            result,
+            trueValue,
+            "",
+            ""
+        });
+
+        instructions.push_back({
+            IROpcode::JUMP,
+            "",
+            "",
+            "",
+            endLabel
+        });
+
+        instructions.push_back({
+            IROpcode::LABEL,
+            "",
+            "",
+            "",
+            falseLabel
+        });
+
+        std::string falseValue =
+            node->third ? generateExpression(node->third) : "0";
+
+        instructions.push_back({
+            IROpcode::ASSIGN,
+            result,
+            falseValue,
+            "",
+            ""
+        });
+
+        instructions.push_back({
+            IROpcode::LABEL,
+            "",
+            "",
+            "",
+            endLabel
+        });
+
+        return result;
+    }
+
+    // --------------------------------------------------------
+    // Comma expression: evaluate the left operand for its side
+    // effects, then yield the right operand.
+    // --------------------------------------------------------
+    if (node->type == NodeType::COMMA)
+    {
+        generateExpression(node->left);
+        return generateExpression(node->right);
+    }
+
+    // --------------------------------------------------------
+    // Assignment used as a value inside another expression.
+    //
+    // Statement-level assignments are handled by generate();
+    // this covers (x = 1) + 2, c ? (x = 1) : (x = 2), and
+    // (x = 1, x + 1).
+    // --------------------------------------------------------
+    if (node->type == NodeType::ASSIGN)
+    {
+        if (!node->left)
+        {
+            return "0";
+        }
+
+        // Whole-object copy.
+        if (node->isAggregate && node->right)
+        {
+            int size = node->size > 0 ? node->size : 4;
+
+            std::string destination =
+                generateLValueAddress(node->left);
+
+            std::string source =
+                generateLValueAddress(node->right);
+
+            if (!destination.empty() && !source.empty())
+            {
+                instructions.push_back({
+                    IROpcode::COPY_OBJECT,
+                    destination,
+                    source,
+                    std::to_string(size),
+                    "ptr"
+                });
+            }
+
+            return node->left->value;
+        }
+
+        // Array element / struct member / dereference store.
+        if (node->left->type == NodeType::ARRAY_ACCESS ||
+            node->left->type == NodeType::MEMBER_ACCESS ||
+            node->left->type == NodeType::PTR_MEMBER_ACCESS ||
+            node->left->type == NodeType::DEREFERENCE)
+        {
+            std::string value =
+                node->right ? generateExpression(node->right) : "0";
+
+            std::string address =
+                generateLValueAddress(node->left);
+
+            std::string widthType =
+                !node->left->memberType.empty()
+                    ? node->left->memberType
+                    : node->left->inferredType;
+
+            instructions.push_back({
+                IROpcode::STORE,
+                "",
+                address,
+                value,
+                loadWidthForType(widthType)
+            });
+
+            return value;
+        }
+
+        std::string value =
+            node->right ? generateExpression(node->right) : "0";
+
+        instructions.push_back({
+            IROpcode::ASSIGN,
+            node->left->value,
+            value,
+            "",
+            ""
+        });
+
+        return value;
+    }
+
     // ============================================================
     // FUNCTION CALL
     // ============================================================

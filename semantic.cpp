@@ -2435,6 +2435,178 @@ Type SemanticAnalyzer::evaluateNodeType(ASTNode* node)
             return type;
         }
 
+        // --------------------------------------------------------
+        // Conditional (ternary) expression:  cond ? a : b
+        // --------------------------------------------------------
+        case NodeType::TERNARY:
+        {
+            Type conditionType = evaluateNodeType(node->left);
+
+            if (!isBooleanCompatible(conditionType) &&
+                conditionType != Type::UNKNOWN &&
+                conditionType != Type::TYPE_ERROR)
+            {
+                std::cerr
+                    << "Type error: condition of '?:' must be bool or int, but got "
+                    << typeToString(conditionType)
+                    << ".\n";
+
+                ++errorCount;
+            }
+
+            Type trueType = evaluateNodeType(node->right);
+            Type falseType = evaluateNodeType(node->third);
+
+            if (trueType == Type::UNKNOWN || falseType == Type::UNKNOWN ||
+                trueType == Type::TYPE_ERROR || falseType == Type::TYPE_ERROR)
+            {
+                node->inferredType =
+                    node->right && !node->right->inferredType.empty()
+                        ? node->right->inferredType
+                        : "int";
+
+                return trueType == Type::TYPE_ERROR ||
+                               falseType == Type::TYPE_ERROR
+                           ? Type::TYPE_ERROR
+                           : Type::UNKNOWN;
+            }
+
+            if (trueType == falseType)
+            {
+                node->inferredType = node->right->inferredType;
+                return trueType;
+            }
+
+            if (isNumericType(trueType) && isNumericType(falseType))
+            {
+                node->inferredType = "int";
+                return Type::INT;
+            }
+
+            if (trueType == Type::POINTER && falseType == Type::POINTER)
+            {
+                node->inferredType =
+                    !node->right->inferredType.empty()
+                        ? node->right->inferredType
+                        : node->third->inferredType;
+
+                return Type::POINTER;
+            }
+
+            // A null pointer constant may be mixed with a pointer:
+            //     cond ? ptr : 0
+            //     cond ? 0 : ptr
+            long long constant = 0;
+
+            if (trueType == Type::POINTER &&
+                isNumericType(falseType) &&
+                evaluateConstantInt(node->third, constant) &&
+                constant == 0)
+            {
+                node->inferredType = node->right->inferredType;
+                return Type::POINTER;
+            }
+
+            if (falseType == Type::POINTER &&
+                isNumericType(trueType) &&
+                evaluateConstantInt(node->right, constant) &&
+                constant == 0)
+            {
+                node->inferredType = node->third->inferredType;
+                return Type::POINTER;
+            }
+
+            std::cerr
+                << "Type error: branches of '?:' have incompatible types "
+                << typeToString(trueType)
+                << " and "
+                << typeToString(falseType)
+                << ".\n";
+
+            ++errorCount;
+            return Type::TYPE_ERROR;
+        }
+
+        // --------------------------------------------------------
+        // Comma expression: evaluate the left for side effects and
+        // yield the type / value of the right operand.
+        // --------------------------------------------------------
+        case NodeType::COMMA:
+        {
+            evaluateNodeType(node->left);
+
+            Type rightType = evaluateNodeType(node->right);
+
+            if (node->right)
+            {
+                node->inferredType = node->right->inferredType;
+            }
+
+            return rightType;
+        }
+
+        // --------------------------------------------------------
+        // Assignment used inside another expression:
+        //     (x = 1) + 2
+        //     c ? (x = 1) : (x = 2)
+        //     (x = 1, x + 1)
+        // --------------------------------------------------------
+        case NodeType::ASSIGN:
+        {
+            if (!node->left)
+            {
+                return Type::UNKNOWN;
+            }
+
+            Type targetType = evaluateNodeType(node->left);
+            Type actualType = node->right
+                                  ? evaluateNodeType(node->right)
+                                  : Type::VOID;
+
+            if (!areTypesCompatible(targetType, actualType))
+            {
+                std::cerr
+                    << "Type error: cannot assign "
+                    << typeToString(actualType)
+                    << " to lvalue of type "
+                    << typeToString(targetType)
+                    << ".\n";
+
+                ++errorCount;
+            }
+
+            if (node->left->type == NodeType::ARRAY_ACCESS ||
+                node->left->type == NodeType::MEMBER_ACCESS ||
+                node->left->type == NodeType::PTR_MEMBER_ACCESS ||
+                node->left->type == NodeType::DEREFERENCE)
+            {
+                if (isAggregateType(node->left->inferredType))
+                {
+                    node->isAggregate = true;
+                    node->size =
+                        node->left->size > 0
+                            ? node->left->size
+                            : typeSize(node->left->inferredType);
+                    node->elementSize = node->size;
+                }
+
+                node->inferredType = node->left->inferredType;
+                return targetType;
+            }
+
+            SymbolInfo symbol = lookupSymbol(node->left->value);
+
+            if (symbol.isAggregate)
+            {
+                node->isAggregate = true;
+                node->size = symbol.objectSize;
+                node->elementSize = symbol.objectSize;
+            }
+
+            node->inferredType = node->left->inferredType;
+            return targetType;
+        }
+
         case NodeType::BINARY_OP:
         {
             Type leftType = evaluateNodeType(node->left);

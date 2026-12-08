@@ -197,7 +197,7 @@ ASTNode* Parser::primary()
             {
                 while (true)
                 {
-                    ASTNode* argument = expression();
+                    ASTNode* argument = assignmentExpression();
 
                     if (!argument)
                     {
@@ -740,12 +740,155 @@ ASTNode* Parser::logicalOr()
 }
 
 // ============================================================
+// Conditional (ternary) expression
+//
+// conditional: logicalOr ('?' expression ':' conditional)?
+//
+// The true branch is a full expression (a comma is allowed),
+// while the false branch is another conditional expression, so
+// '?:' is right-associative.
+// ============================================================
+
+ASTNode* Parser::conditional()
+{
+    ASTNode* condition = logicalOr();
+
+    if (!condition)
+    {
+        return nullptr;
+    }
+
+    if (match("?"))
+    {
+        ASTNode* trueBranch = expression();
+
+        if (!match(":"))
+        {
+            std::cerr
+                << "Parser error: expected ':' in conditional expression\n";
+        }
+
+        ASTNode* falseBranch = conditional();
+
+        ASTNode* node = new ASTNode(NodeType::TERNARY, "?:");
+
+        node->left = condition;
+        node->right = trueBranch;
+        node->third = falseBranch;
+
+        return node;
+    }
+
+    return condition;
+}
+
+// ============================================================
+// Assignment expression
+//
+// assignment: conditional
+//           | unary '=' assignment
+//           | unary '+=' assignment
+//           | ...
+//
+// Assignment is right-associative: a = b = c.
+// ============================================================
+
+ASTNode* Parser::assignmentExpression()
+{
+    ASTNode* left = conditional();
+
+    if (!left)
+    {
+        return nullptr;
+    }
+
+    // --------------------------------------------------------
+    // Simple assignment:  lvalue = assignment
+    // --------------------------------------------------------
+    if (match("="))
+    {
+        ASTNode* rhs = assignmentExpression();
+
+        ASTNode* assign = new ASTNode(NodeType::ASSIGN, "=");
+        assign->left = left;
+        assign->right = rhs;
+
+        return assign;
+    }
+
+    // --------------------------------------------------------
+    // Compound assignment:  lvalue += assignment
+    // --------------------------------------------------------
+    if (check("+=") || check("-=") ||
+        check("*=") || check("/=") ||
+        check("%="))
+    {
+        std::string opStr = advance().value;
+        char mathOp = opStr[0];
+
+        ASTNode* rhs = assignmentExpression();
+
+        ASTNode* binOp = new ASTNode(
+            NodeType::BINARY_OP,
+            std::string(1, mathOp));
+
+        binOp->left = cloneAST(left);
+        binOp->right = rhs;
+
+        ASTNode* assign = new ASTNode(NodeType::ASSIGN, "=");
+        assign->left = left;
+        assign->right = binOp;
+
+        return assign;
+    }
+
+    // --------------------------------------------------------
+    // Postfix increment / decrement on an arbitrary lvalue:
+    //     a[i]++
+    //     p->x--
+    //     (*p)++
+    // --------------------------------------------------------
+    if (check("++") || check("--"))
+    {
+        std::string incOp = advance().value;
+        std::string mathOp = (incOp == "++") ? "+" : "-";
+
+        ASTNode* binOp = new ASTNode(NodeType::BINARY_OP, mathOp);
+        binOp->left = cloneAST(left);
+        binOp->right = new ASTNode(NodeType::NUMBER, "1");
+
+        ASTNode* assign = new ASTNode(NodeType::ASSIGN, "=");
+        assign->left = left;
+        assign->right = binOp;
+
+        return assign;
+    }
+
+    return left;
+}
+
+// ============================================================
 // Expression
+//
+// expression: assignment (',' assignment)*
 // ============================================================
 
 ASTNode* Parser::expression()
 {
-    return logicalOr();
+    ASTNode* node = assignmentExpression();
+
+    while (match(","))
+    {
+        ASTNode* right = assignmentExpression();
+
+        ASTNode* comma = new ASTNode(NodeType::COMMA, ",");
+        comma->left = node;
+        comma->right = right;
+
+        node = comma;
+    }
+
+    return node;
 }
 
 // ============================================================
@@ -757,7 +900,7 @@ ASTNode* Parser::parseInitializer()
 {
     if (!match("{"))
     {
-        return expression();
+        return assignmentExpression();
     }
 
     ASTNode* list = new ASTNode(NodeType::INIT_LIST, "INIT_LIST");
@@ -771,7 +914,7 @@ ASTNode* Parser::parseInitializer()
         }
         else
         {
-            list->children.push_back(expression());
+            list->children.push_back(assignmentExpression());
         }
 
         if (!match(","))
@@ -843,7 +986,7 @@ ASTNode* Parser::varDeclaration()
             }
             else
             {
-                rhs = expression();
+                rhs = assignmentExpression();
             }
         }
 
@@ -925,7 +1068,7 @@ ASTNode* Parser::varDeclaration()
             else
             {
                 initList = new ASTNode(NodeType::INIT_LIST, "INIT_LIST");
-                initList->children.push_back(expression());
+                initList->children.push_back(assignmentExpression());
             }
         }
 
@@ -961,7 +1104,7 @@ ASTNode* Parser::varDeclaration()
         }
         else
         {
-            rhs = expression();
+            rhs = assignmentExpression();
         }
     }
 
@@ -1786,7 +1929,7 @@ ASTNode* Parser::parseStructOrUnion(bool isUnion, bool allowDeclarators)
                 }
                 else
                 {
-                    decl->right = expression();
+                    decl->right = assignmentExpression();
                 }
             }
 
@@ -1847,7 +1990,7 @@ ASTNode* Parser::parseEnum(bool allowDeclarators)
 
         if (match("="))
         {
-            ASTNode* value = expression();
+            ASTNode* value = assignmentExpression();
             item->right = value;
 
             if (value && value->type == NodeType::NUMBER)
@@ -1893,7 +2036,7 @@ ASTNode* Parser::parseEnum(bool allowDeclarators)
 
             if (match("="))
             {
-                decl->right = expression();
+                decl->right = assignmentExpression();
             }
 
             declarations->children.push_back(decl);

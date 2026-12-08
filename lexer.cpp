@@ -198,6 +198,130 @@ Token Lexer::number()
     std::string value;
     int startLine = line;
 
+    // --------------------------------------------------------
+    // Hexadecimal and binary literals: 0x1F, 0X2a, 0b1010
+    // --------------------------------------------------------
+    if (peek() == '0' &&
+        (peekNext() == 'x' || peekNext() == 'X' ||
+         peekNext() == 'b' || peekNext() == 'B'))
+    {
+        char prefix = peekNext();
+
+        advance(); // '0'
+        advance(); // 'x' or 'b'
+
+        bool hex = (prefix == 'x' || prefix == 'X');
+
+        std::string digits;
+
+        while (!isAtEnd())
+        {
+            char c = peek();
+
+            if (hex)
+            {
+                if (!isxdigit(static_cast<unsigned char>(c)))
+                    break;
+            }
+            else
+            {
+                if (c != '0' && c != '1')
+                    break;
+            }
+
+            digits.push_back(advance());
+        }
+
+        // Optional integer suffix: u, U, l, L.
+        while (!isAtEnd() &&
+               (peek() == 'u' || peek() == 'U' ||
+                peek() == 'l' || peek() == 'L'))
+        {
+            advance();
+        }
+
+        try
+        {
+            unsigned long long v = std::stoull(
+                digits.empty() ? "0" : digits,
+                nullptr,
+                hex ? 16 : 2);
+
+            return {TokenType::NUMBER, std::to_string(v), startLine};
+        }
+        catch (...)
+        {
+            return {TokenType::NUMBER, "0", startLine};
+        }
+    }
+
+    // --------------------------------------------------------
+    // Octal literals: 0123, 0755
+    //
+    // A leading zero followed by more digits is octal.  An
+    // invalid digit (8 or 9) makes it a decimal literal so the
+    // compiler still produces something sensible instead of
+    // rejecting the program.
+    // --------------------------------------------------------
+    if (peek() == '0' &&
+        peekNext() >= '0' && peekNext() <= '9')
+    {
+        std::string digits;
+
+        while (!isAtEnd() &&
+               isdigit(static_cast<unsigned char>(peek())))
+        {
+            digits.push_back(advance());
+        }
+
+        bool isOctal = true;
+
+        for (char c : digits)
+        {
+            if (c < '0' || c > '7')
+            {
+                isOctal = false;
+                break;
+            }
+        }
+
+        // A following '.' or exponent means this is a decimal
+        // floating-point literal such as 00.5, not an octal one.
+        if (peek() == '.' || peek() == 'e' || peek() == 'E')
+        {
+            isOctal = false;
+        }
+
+        if (isOctal)
+        {
+            // Optional integer suffix: u, U, l, L.
+            while (!isAtEnd() &&
+                   (peek() == 'u' || peek() == 'U' ||
+                    peek() == 'l' || peek() == 'L'))
+            {
+                advance();
+            }
+
+            try
+            {
+                unsigned long long v = std::stoull(
+                    digits.empty() ? "0" : digits,
+                    nullptr,
+                    8);
+
+                return {TokenType::NUMBER, std::to_string(v), startLine};
+            }
+            catch (...)
+            {
+                return {TokenType::NUMBER, "0", startLine};
+            }
+        }
+
+        // Not a valid octal literal: keep the digits as the
+        // integer part of a decimal literal.
+        value = digits;
+    }
+
     // Integer portion
     while (!isAtEnd() && isdigit(static_cast<unsigned char>(peek())))
     {

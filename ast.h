@@ -19,6 +19,10 @@ enum class NodeType
     LOGICAL_OR,
     LOGICAL_NOT,
 
+    // Conditional (?:) and comma expressions.
+    TERNARY,
+    COMMA,
+
     ASSIGN,
     VAR_DECL,
 
