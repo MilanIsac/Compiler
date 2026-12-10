@@ -35,7 +35,13 @@ readable and split into clear stages rather than optimized for production use.
 - Control-flow graph construction with dominators and dominance frontiers
 - Direct x86-64 assembly generation
 - Function pointers and indirect calls
+- Function prototypes and forward declarations
+- Variadic function declarations and calls
+- File-scope global variables, including arrays and aggregates
+- A small preprocessor with includes, object/function-like macros, and
+  conditional compilation
 - Struct/union aggregate assignment and initializer lists
+- String literals stored in read-only data
 - Arithmetic, logical, bitwise, comparison, assignment, ternary, and comma
   expressions
 - Decimal, hexadecimal, octal, and binary integer literals
@@ -55,6 +61,7 @@ readable and split into clear stages rather than optimized for production use.
 - Type modifiers: `const`, `signed`, `unsigned`, `long`, `short`
 - Function pointer types
 - One- and multi-dimensional arrays
+- `extern` and `static` storage-class specifiers
 - `sizeof(type)` and `sizeof expression`
 - Explicit casts such as `(int)x` and `(char*)p`
 
@@ -78,6 +85,7 @@ readable and split into clear stages rather than optimized for production use.
 ### Statements
 
 - Variable and array declarations
+- Global variable declarations and constant initializers
 - Blocks and nested scopes
 - `if` / `else`
 - `while`
@@ -104,17 +112,30 @@ readable and split into clear stages rather than optimized for production use.
 - Binary integers: `0b1010`
 - Integer suffixes: `u`, `U`, `l`, `L`
 - Boolean literals: `true`, `false`
-- Character and string literals are tokenized, though full string handling is
-  limited
+- Character literals
+- String literals, emitted as NUL-terminated `.rodata` and passed by address
 
 ### Functions
 
-- Function definitions
+- Function definitions and prototypes
+- Forward declarations, including unnamed parameters
 - Parameters and return values
 - Recursive calls
 - Direct calls
 - Calls through function pointers
+- Variadic declarations and calls (`...`)
 - Up to six integer/pointer arguments (System V AMD64 ABI registers)
+- Symbols can be shared across separately compiled objects with `extern`
+
+### Preprocessor
+
+- `#include "file"` and `#include <file>` with recursive includes
+- Built-in headers: `stdio.h`, `stdlib.h`, `string.h`, `stddef.h`, `stdint.h`,
+  `limits.h`, `stdbool.h`, and a minimal `stdarg.h`
+- Object-like and function-like `#define`
+- `#undef`
+- `#ifdef`, `#ifndef`, `#if`, `#elif`, `#else`, `#endif`, and `defined(...)`
+- Line continuations with `\` and comment stripping
 
 ---
 
@@ -122,25 +143,30 @@ readable and split into clear stages rather than optimized for production use.
 
 The compiler intentionally implements a subset of C. Notable gaps include:
 
-- Preprocessor directives (`#include`, `#define`, macros, conditional
-  compilation)
-- Multiple source files / separate compilation
-- The C standard library and header files
 - Fully featured floating-point arithmetic
-- Variadic functions
 - More than six function arguments
 - Passing or returning `struct` / `union` values by value
 - Multiple declarators in one declaration, such as `int a, b;`
 - General pointer arithmetic such as `p + n` and `p - n`
 - Full old-value semantics for postfix `++` / `--` inside expressions
-- String-literal array initialization
+- String-literal array initialization and string literals in global
+  initializers
 - Arrays of function pointers
 - Arrays hidden behind typedefs
 - Anonymous enums inside structs
-- General global initializers
 - Complete 64-bit `long` arithmetic and full integer promotion rules
 - Register allocation (generated code is stack-based)
 - Reliable nonzero exit codes for all parser errors
+
+Preprocessor limitations:
+
+- Only the built-in header stubs listed above are available; real system
+  headers are not parsed.
+- `#include` search is limited to the including file's directory and the
+  built-in headers (no `-I` paths or system include directories).
+- `va_start`, `va_arg`, `va_end`, and `va_copy` are not implemented, so
+  variadic functions can be declared and called but cannot consume their
+  arguments with the standard macros.
 
 Unsupported constructs may produce a diagnostic, incorrect code, or a crash;
 this is an educational compiler, not a conforming C implementation.
@@ -159,7 +185,7 @@ Build the compiler directly with `g++`:
 
 ```bash
 g++ -std=c++17 -g \
-    lexer.cpp parser.cpp semantic.cpp ir.cpp \
+    lexer.cpp preprocessor.cpp parser.cpp semantic.cpp ir.cpp \
     optimizer.cpp cfg.cpp codegen.cpp main.cpp \
     -o compiler
 ```
@@ -168,7 +194,7 @@ Optional AddressSanitizer build:
 
 ```bash
 g++ -std=c++17 -g -fsanitize=address \
-    lexer.cpp parser.cpp semantic.cpp ir.cpp \
+    lexer.cpp preprocessor.cpp parser.cpp semantic.cpp ir.cpp \
     optimizer.cpp cfg.cpp codegen.cpp main.cpp \
     -o compiler-asan
 ```
@@ -260,8 +286,9 @@ The program exits with status `40`.
 
 | File | Purpose |
 | --- | --- |
-| `main.cpp` | Driver: reads source, runs each compiler stage, writes assembly |
+| `main.cpp` | Driver: reads source, preprocesses, runs each compiler stage, writes assembly |
 | `lexer.h`, `lexer.cpp` | Tokenizer: keywords, identifiers, numbers, operators, comments |
+| `preprocessor.h`, `preprocessor.cpp` | Includes, macro expansion, conditional compilation, built-in headers |
 | `ast.h` | AST node definitions, cloning/freeing, AST printing |
 | `parser.h`, `parser.cpp` | Recursive-descent parser and declaration handling |
 | `semantic.h`, `semantic.cpp` | Symbol tables, type checking, struct/union layout, enums, typedefs, initializer annotation |
@@ -282,6 +309,8 @@ operations for:
 - Direct and indirect calls
 - Variable assignment and function addresses
 - Array/object allocation, address computation, loads, stores, and object copies
+- Global data declarations with constant initializers
+- String-literal declarations in read-only data
 - Explicit casts
 
 ### Optimization passes
@@ -338,6 +367,16 @@ Expected exit statuses are `11`, `5`, and `55`.
   can emit stores directly.
 - Function names used as values become function addresses and can be called
   indirectly through function pointers.
+- Global variables are emitted in `.data`/`.bss`; their assembler labels are
+  mangled (`__g_<name>`) and aliased back to the original C name with
+  `.globl`/`.set`, avoiding collisions with assembler register names such as
+  `ch`.
+- Global initializers are encoded as `offset:width:value` entries so nested
+  aggregates and padding are written correctly.
+- String literals are emitted as NUL-terminated bytes in `.rodata` and referenced
+  through RIP-relative addresses.
+- The preprocessor runs before lexing and recursively expands built-in and
+  local headers.
 - Control-flow constructs are lowered to labels and jumps before code
   generation.
 - The control-flow graph is built for analysis/printing and includes dominator

@@ -86,6 +86,12 @@ struct FunctionInfo
     std::vector<std::string> parameterNames;
     std::vector<Type> parameterTypes;
     std::vector<std::string> parameterTypeStrings;
+
+    // True when the function is declared with '...'.
+    bool variadic = false;
+
+    // True when a body (not just a prototype) has been seen.
+    bool defined = false;
 };
 
 // ============================================================
@@ -108,6 +114,12 @@ private:
     std::unordered_map<std::string, FunctionInfo> functionTable;
 
     // --------------------------------------------------------
+    // File-scope variables.  Looked up after local scopes so
+    // functions can refer to globals declared later in the file.
+    // --------------------------------------------------------
+    std::unordered_map<std::string, SymbolInfo> globalSymbols;
+
+    // --------------------------------------------------------
     // User-defined types
     // --------------------------------------------------------
     std::unordered_map<std::string, StructInfo> structTable;
@@ -118,6 +130,7 @@ private:
     // Type handling
     // --------------------------------------------------------
     void collectTypes(const std::vector<ASTNode*>& statements);
+    void collectGlobals(const std::vector<ASTNode*>& statements);
     void registerStructDefinition(ASTNode* node);
     void registerEnumDefinition(ASTNode* node);
     bool evaluateConstantInt(ASTNode* node, long long& value);

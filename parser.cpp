@@ -10,7 +10,9 @@
 Parser::Parser(std::vector<Token> tokens)
     : tokens(std::move(tokens)),
       pos(0),
-      anonymousTypeCounter(0)
+      anonymousTypeCounter(0),
+      topLevel(false),
+      pendingExtern(false)
 {
 }
 
@@ -933,6 +935,9 @@ ASTNode* Parser::parseInitializer()
 
 ASTNode* Parser::varDeclaration()
 {
+    bool declarationExtern = pendingExtern;
+    pendingExtern = false;
+
     std::string fullType = parseTypeSpec();
 
     // --------------------------------------------------------
@@ -995,6 +1000,8 @@ ASTNode* Parser::varDeclaration()
         ASTNode* decl = new ASTNode(NodeType::VAR_DECL, fullType + "(*)");
         decl->left = new ASTNode(NodeType::IDENTIFIER, fpName);
         decl->right = rhs;
+        decl->isGlobal = topLevel;
+        decl->isExtern = declarationExtern;
         return decl;
     }
 
@@ -1079,6 +1086,8 @@ ASTNode* Parser::varDeclaration()
         decl->right = dims[0];
         decl->third = initList;
         decl->dims = dimensionSizes;
+        decl->isGlobal = topLevel;
+        decl->isExtern = declarationExtern;
 
         // dims[0] is already owned through decl->right; the
         // remaining dimensions are stored in children.
@@ -1118,6 +1127,8 @@ ASTNode* Parser::varDeclaration()
 
     decl->right = rhs;
     decl->third = initList;
+    decl->isGlobal = topLevel;
+    decl->isExtern = declarationExtern;
 
     return decl;
 }
@@ -1244,6 +1255,11 @@ ASTNode* Parser::parseBlock()
 
     ASTNode* block = new ASTNode(NodeType::BLOCK, "BLOCK");
 
+    // Declarations inside a block are local variables, never
+    // file-scope globals.
+    bool previousTopLevel = topLevel;
+    topLevel = false;
+
     while (pos < tokens.size() && !check("}"))
     {
         ASTNode* node = statement();
@@ -1257,6 +1273,8 @@ ASTNode* Parser::parseBlock()
     {
         std::cerr << "Parser error: expected '}'\n";
     }
+
+    topLevel = previousTopLevel;
 
     return block;
 }
@@ -1623,11 +1641,33 @@ ASTNode* Parser::statement()
     {
     }
 
+    // Storage-class state does not carry across statements.
+    pendingExtern = false;
+
     Token t = peek();
 
     if (t.type == TokenType::UNKNOWN && t.value.empty())
     {
         return nullptr;
+    }
+
+    // --------------------------------------------------------
+    // Storage-class specifiers:
+    //
+    //     extern int add(int a, int b);
+    //     static int counter;
+    //
+    // They only affect linkage; the compiler treats a
+    // file-scope declaration as a global either way.
+    // --------------------------------------------------------
+    while (t.type == TokenType::KEYWORD &&
+           (t.value == "extern" || t.value == "static"))
+    {
+        if (t.value == "extern")
+            pendingExtern = true;
+
+        advance();
+        t = peek();
     }
 
     if (t.type == TokenType::IDENTIFIER &&
@@ -1807,8 +1847,19 @@ std::string Parser::parseTypeSpec()
         }
     }
     else if (peek().type == TokenType::IDENTIFIER &&
-             typedefNames.find(peek().value) != typedefNames.end())
+             typedefNames.find(peek().value) != typedefNames.end() &&
+             !(!prefix.empty() &&
+               pos + 1 < tokens.size() &&
+               tokens[pos + 1].value == ";"))
     {
+        // The "!" guard keeps a typedef name that is immediately
+        // followed by ';' from being swallowed as the base type when a
+        // prefix is already present.  This happens when a typedef is
+        // redeclared, e.g. "typedef unsigned long size_t;" in a second
+        // system header:
+        //
+        //     typedef unsigned long size_t;
+        //                           ^ actually the alias
         base = typedefNames[advance().value];
     }
     else if (isTypeKeyword(peek()))
@@ -1856,6 +1907,10 @@ ASTNode* Parser::parseStructOrUnion(bool isUnion, bool allowDeclarators)
         isUnion ? NodeType::UNION_DECL : NodeType::STRUCT_DECL,
         name);
 
+    // Fields are never file-scope variables.
+    bool previousTopLevel = topLevel;
+    topLevel = false;
+
     while (!check("}") &&
            !(peek().type == TokenType::UNKNOWN && peek().value.empty()))
     {
@@ -1894,6 +1949,8 @@ ASTNode* Parser::parseStructOrUnion(bool isUnion, bool allowDeclarators)
             << " definition\n";
     }
 
+    topLevel = previousTopLevel;
+
     // --------------------------------------------------------
     // Optional declarators after the closing brace:
     //
@@ -1920,6 +1977,7 @@ ASTNode* Parser::parseStructOrUnion(bool isUnion, bool allowDeclarators)
                     name + pointerSuffix);
 
             decl->left = new ASTNode(NodeType::IDENTIFIER, declaratorName);
+            decl->isGlobal = topLevel;
 
             if (match("="))
             {
@@ -2033,6 +2091,7 @@ ASTNode* Parser::parseEnum(bool allowDeclarators)
                 "enum " + name + pointerSuffix);
 
             decl->left = new ASTNode(NodeType::IDENTIFIER, declaratorName);
+            decl->isGlobal = topLevel;
 
             if (match("="))
             {
@@ -2250,6 +2309,22 @@ ASTNode* Parser::parseFunction()
         {
             while (true)
             {
+                // --------------------------------------------
+                // Variadic marker:  ..., int last)
+                // --------------------------------------------
+                if (check(".") &&
+                    pos + 2 < tokens.size() &&
+                    tokens[pos + 1].value == "." &&
+                    tokens[pos + 2].value == ".")
+                {
+                    advance();
+                    advance();
+                    advance();
+
+                    function->isVariadic = true;
+                    break;
+                }
+
                 Token paramType = peek();
 
                 if (!isTypeStart(paramType))
@@ -2265,14 +2340,14 @@ ASTNode* Parser::parseFunction()
 
                 std::string fullParamType = parseTypeSpec();
 
-                Token paramName = peek();
-
-                bool nameConsumed = false;
+                std::string parameterName;
 
                 // --------------------------------------------
                 // Function pointer parameter:
                 //
                 //     int apply(int (*fn)(int, int), int a)
+                //
+                // The name is optional in a prototype.
                 // --------------------------------------------
                 if (check("(") &&
                     pos + 1 < tokens.size() &&
@@ -2281,7 +2356,11 @@ ASTNode* Parser::parseFunction()
                     advance(); // '('
                     advance(); // '*'
 
-                    if (peek().type != TokenType::IDENTIFIER)
+                    if (peek().type == TokenType::IDENTIFIER)
+                    {
+                        parameterName = advance().value;
+                    }
+                    else if (!check(")"))
                     {
                         std::cerr
                             << "Parser error [line "
@@ -2292,8 +2371,6 @@ ASTNode* Parser::parseFunction()
                         return nullptr;
                     }
 
-                    paramName = advance();
-                    nameConsumed = true;
                     fullParamType += "(*)";
 
                     match(")");
@@ -2315,25 +2392,28 @@ ASTNode* Parser::parseFunction()
                         }
                     }
                 }
-
-                if (paramName.type != TokenType::IDENTIFIER)
+                else if (peek().type == TokenType::IDENTIFIER)
                 {
-                    std::cerr
-                        << "Parser error [line "
-                        << paramName.line
-                        << "]: expected parameter name\n";
-
-                    freeAST(function);
-                    return nullptr;
+                    parameterName = advance().value;
                 }
 
-                if (!nameConsumed)
+                // Array parameters keep their pointer-like type.
+                while (check("["))
                 {
                     advance();
+
+                    while (!check("]") &&
+                           !(peek().type == TokenType::UNKNOWN &&
+                             peek().value.empty()))
+                    {
+                        advance();
+                    }
+
+                    match("]");
                 }
 
                 ASTNode* parameter =
-                    new ASTNode(NodeType::IDENTIFIER, paramName.value);
+                    new ASTNode(NodeType::IDENTIFIER, parameterName);
 
                 // Parameter type is stored in the parameter's
                 // fourth field.
@@ -2361,6 +2441,16 @@ ASTNode* Parser::parseFunction()
 
         freeAST(function);
         return nullptr;
+    }
+
+    // ========================================================
+    // Function prototype / forward declaration
+    // ========================================================
+
+    if (match(";"))
+    {
+        function->left = nullptr;
+        return function;
     }
 
     // ========================================================
@@ -2399,6 +2489,7 @@ std::vector<ASTNode*> Parser::parseProgram()
 
     while (pos < tokens.size())
     {
+        topLevel = true;
         ASTNode* node = statement();
 
         if (node)

@@ -54,6 +54,340 @@ bool CodeGenerator::isNumber(const string& value) const
 
 
 // ============================================================
+// File-scope variables
+// ============================================================
+
+bool CodeGenerator::isGlobalName(const string& name) const
+{
+    return globalNames.find(name) != globalNames.end();
+}
+
+string CodeGenerator::globalLabel(const string& name)
+{
+    return "__g_" + name;
+}
+
+void CodeGenerator::collectGlobalDeclarations(
+    const vector<IRInstruction>& instructions)
+{
+    globalNames.clear();
+    globalSizes.clear();
+    globalWidths.clear();
+    globalInitializers.clear();
+
+    for (const auto& inst : instructions)
+    {
+        if (inst.opcode != IROpcode::GLOBAL_DECL)
+            continue;
+
+        int size = 0;
+
+        try
+        {
+            size = std::stoi(inst.operand2);
+        }
+        catch (...)
+        {
+            size = 0;
+        }
+
+        const string& type = inst.operand1;
+
+        int width = 4;
+
+        if (type.find("(*)") != string::npos ||
+            type.find('*') != string::npos)
+        {
+            width = 8;
+        }
+        else if (type.find("char") != string::npos)
+        {
+            width = 1;
+        }
+        else if (type.find("short") != string::npos)
+        {
+            width = 2;
+        }
+        else if (type.find("long") != string::npos ||
+                 type == "double")
+        {
+            width = 8;
+        }
+
+        if (width > size && size > 0)
+            width = size;
+
+        if (size <= 0 && globalNames.count(inst.result))
+        {
+            // A later 'extern' declaration must not erase the
+            // storage information from an earlier definition.
+            continue;
+        }
+
+        globalNames.insert(inst.result);
+        globalSizes[inst.result] = size;
+        globalWidths[inst.result] = width;
+        globalInitializers[inst.result] = inst.label;
+    }
+}
+
+void CodeGenerator::emitGlobalData(ostream& out)
+{
+    if (globalNames.empty())
+        return;
+
+    out << ".data\n";
+
+    for (const auto& inst : globalInitializers)
+    {
+        const string& name = inst.first;
+        const string& initializer = inst.second;
+
+        int size = globalSizes[name];
+        int width = globalWidths[name];
+
+        // External declarations have no storage.
+        if (size <= 0)
+        {
+            out << ".set " << globalLabel(name)
+                << ", \"" << name << "\"\n";
+            continue;
+        }
+
+        if (width <= 0)
+            width = 4;
+
+        int align = width;
+
+        if (align < 1) align = 1;
+        if (align > 8) align = 8;
+
+        out << ".globl " << globalLabel(name) << "\n";
+
+        if (align > 1)
+            out << ".align " << align << "\n";
+
+        out << globalLabel(name) << ":\n";
+
+        if (!initializer.empty())
+        {
+            vector<string> entries;
+            string current;
+
+            for (char c : initializer)
+            {
+                if (c == ',')
+                {
+                    entries.push_back(current);
+                    current.clear();
+                }
+                else
+                {
+                    current.push_back(c);
+                }
+            }
+
+            entries.push_back(current);
+
+            int emittedBytes = 0;
+
+            for (const string& entry : entries)
+            {
+                int offset = emittedBytes;
+                int entryWidth = width;
+                string value = entry;
+
+                size_t first = entry.find(':');
+
+                if (first != string::npos)
+                {
+                    size_t second = entry.find(':', first + 1);
+
+                    if (second != string::npos)
+                    {
+                        try
+                        {
+                            offset = std::stoi(entry.substr(0, first));
+                            entryWidth = std::stoi(
+                                entry.substr(first + 1, second - first - 1));
+                            value = entry.substr(second + 1);
+                        }
+                        catch (...)
+                        {
+                            offset = emittedBytes;
+                            entryWidth = width;
+                            value = entry;
+                        }
+                    }
+                }
+
+                if (entryWidth <= 0)
+                    entryWidth = width;
+
+                if (offset > emittedBytes)
+                    out << "    .zero " << (offset - emittedBytes) << "\n";
+
+                const char* directive =
+                    entryWidth == 1 ? ".byte" :
+                    entryWidth == 2 ? ".word" :
+                    entryWidth == 8 ? ".quad" : ".long";
+
+                out << "    " << directive << " " << value << "\n";
+
+                emittedBytes = offset + entryWidth;
+            }
+
+            if (emittedBytes < size)
+                out << "    .zero " << (size - emittedBytes) << "\n";
+        }
+        else
+        {
+            out << "    .zero " << size << "\n";
+        }
+
+        // Export the original C name as an alias of the mangled
+        // assembler label.
+        out << ".globl \"" << name << "\"\n";
+        out << ".set \"" << name << "\", " << globalLabel(name) << "\n";
+    }
+
+    out << "\n";
+}
+
+bool CodeGenerator::isStringLabel(const string& name) const
+{
+    return stringLabels.find(name) != stringLabels.end();
+}
+
+void CodeGenerator::collectStringDeclarations(
+    const vector<IRInstruction>& instructions)
+{
+    stringLabels.clear();
+    stringValues.clear();
+
+    for (const auto& inst : instructions)
+    {
+        if (inst.opcode != IROpcode::STRING_DECL)
+            continue;
+
+        stringLabels.insert(inst.result);
+        stringValues[inst.result] = inst.operand1;
+    }
+}
+
+void CodeGenerator::emitStringData(ostream& out)
+{
+    if (stringLabels.empty())
+        return;
+
+    out << ".section .rodata\n";
+
+    for (const auto& entry : stringValues)
+    {
+        const string& label = entry.first;
+        const string& value = entry.second;
+
+        out << label << ":\n";
+
+        // Emit bytes explicitly so embedded NULs, newlines and
+        // other control characters survive.
+        for (unsigned char c : value)
+        {
+            out << "    .byte " << static_cast<int>(c) << "\n";
+        }
+
+        // Trailing NUL terminator.
+        out << "    .byte 0\n";
+    }
+
+    out << "\n";
+}
+
+void CodeGenerator::emitGlobalLoad(
+    ostream& out,
+    const string& name,
+    const string& targetRegister)
+{
+    int width = 4;
+
+    auto it = globalWidths.find(name);
+
+    if (it != globalWidths.end())
+        width = it->second;
+
+    if (width == 8)
+    {
+        out << "    mov rax, QWORD PTR [rip+" << globalLabel(name) << "]\n";
+
+        if (targetRegister != "rax")
+        {
+            out << "    mov " << targetRegister << ", eax\n";
+        }
+    }
+    else if (width == 1)
+    {
+        out << "    movsx " << targetRegister
+            << ", BYTE PTR [rip+" << globalLabel(name) << "]\n";
+    }
+    else if (width == 2)
+    {
+        out << "    movsx " << targetRegister
+            << ", WORD PTR [rip+" << globalLabel(name) << "]\n";
+    }
+    else
+    {
+        out << "    mov " << targetRegister
+            << ", DWORD PTR [rip+" << globalLabel(name) << "]\n";
+    }
+}
+
+void CodeGenerator::emitGlobalStore(
+    ostream& out,
+    const string& name,
+    const string& operand)
+{
+    int width = 4;
+
+    auto it = globalWidths.find(name);
+
+    if (it != globalWidths.end())
+        width = it->second;
+
+    if (width == 8)
+    {
+        if (operand.empty())
+        {
+            out << "    xor rax, rax\n";
+        }
+        else if (isNumber(operand))
+        {
+            out << "    mov rax, " << operand << "\n";
+        }
+        else if (isGlobalName(operand))
+        {
+            emitGlobalLoad(out, operand, "rax");
+        }
+        else
+        {
+            int offset = getOffset(operand);
+            out << "    mov rax, QWORD PTR [rbp" << offset << "]\n";
+        }
+
+        out << "    mov QWORD PTR [rip+" << globalLabel(name) << "], rax\n";
+        return;
+    }
+
+    emitOperand(out, operand, "eax");
+
+    if (width == 1)
+        out << "    mov BYTE PTR [rip+" << globalLabel(name) << "], al\n";
+    else if (width == 2)
+        out << "    mov WORD PTR [rip+" << globalLabel(name) << "], ax\n";
+    else
+        out << "    mov DWORD PTR [rip+" << globalLabel(name) << "], eax\n";
+}
+
+// ============================================================
 // Reset state for a new function
 // ============================================================
 
@@ -167,6 +501,14 @@ void CodeGenerator::collectOperands(
         if (operand.empty() || isNumber(operand))
             return;
 
+        // Globals live in static storage, not in the stack frame.
+        if (isGlobalName(operand))
+            return;
+
+        // String labels are addresses, not stack slots.
+        if (isStringLabel(operand))
+            return;
+
         if (!operand.empty() &&
             (operand[0] == '.' ||
              operand.find("label") == 0))
@@ -188,6 +530,8 @@ void CodeGenerator::collectOperands(
         {
             case IROpcode::ARRAY_DECL:
             case IROpcode::ALLOC:
+            case IROpcode::GLOBAL_DECL:
+            case IROpcode::STRING_DECL:
                 break;
 
             case IROpcode::ADDRESS:
@@ -313,7 +657,8 @@ void CodeGenerator::collectOperands(
         {
             if (inst.opcode == IROpcode::ADDRESS ||
                 inst.opcode == IROpcode::PTR_ADDRESS ||
-                inst.opcode == IROpcode::FUNC_ADDR)
+                inst.opcode == IROpcode::FUNC_ADDR ||
+                inst.opcode == IROpcode::STRING_DECL)
             {
                 if (pointerVars.insert(inst.result).second)
                     ptrChanged = true;
@@ -345,7 +690,16 @@ void CodeGenerator::collectOperands(
             }
             else if (inst.opcode == IROpcode::ASSIGN)
             {
-                if (pointerVars.count(inst.operand1))
+                if (pointerVars.count(inst.operand1) ||
+                    isStringLabel(inst.operand1))
+                {
+                    if (pointerVars.insert(inst.result).second)
+                        ptrChanged = true;
+                }
+            }
+            else if (inst.opcode == IROpcode::CALL)
+            {
+                if (pointerReturnFunctions.count(inst.label))
                 {
                     if (pointerVars.insert(inst.result).second)
                         ptrChanged = true;
@@ -417,6 +771,35 @@ void CodeGenerator::emitOperand(
         return;
     }
 
+    // File-scope variable.
+    if (isGlobalName(operand))
+    {
+        emitGlobalLoad(out, operand, targetRegister);
+        return;
+    }
+
+    // String literal: its address is the value.
+    if (isStringLabel(operand))
+    {
+        string reg64 = targetRegister;
+
+        if (reg64 == "eax" || reg64 == "ax" || reg64 == "al")
+            reg64 = "rax";
+        else if (reg64 == "ecx" || reg64 == "cx" || reg64 == "cl")
+            reg64 = "rcx";
+        else if (reg64 == "edx" || reg64 == "dx" || reg64 == "dl")
+            reg64 = "rdx";
+        else if (reg64 == "esi" || reg64 == "si")
+            reg64 = "rsi";
+        else if (reg64 == "edi" || reg64 == "di")
+            reg64 = "rdi";
+        else if (reg64 == "r8d") reg64 = "r8";
+        else if (reg64 == "r9d") reg64 = "r9";
+
+        out << "    lea " << reg64 << ", [rip+" << operand << "]\n";
+        return;
+    }
+
     // Variable / temporary.
     int offset = getOffset(operand);
 
@@ -438,6 +821,31 @@ void CodeGenerator::emitArrayAddress(
     const string& byteOffset,
     const string& targetRegister)
 {
+    if (isGlobalName(arrayName))
+    {
+        out << "    lea " << targetRegister
+            << ", [rip+" << globalLabel(arrayName) << "]\n";
+
+        if (!byteOffset.empty() && byteOffset != "0")
+        {
+            if (isNumber(byteOffset))
+            {
+                out << "    add " << targetRegister
+                    << ", " << byteOffset << "\n";
+            }
+            else
+            {
+                int offset = getOffset(byteOffset);
+
+                out << "    mov ecx, DWORD PTR [rbp"
+                    << offset << "]\n";
+                out << "    add " << targetRegister << ", rcx\n";
+            }
+        }
+
+        return;
+    }
+
     int baseOffset = 0;
     auto it = arrayOffsets.find(arrayName);
 
@@ -487,6 +895,13 @@ void CodeGenerator::storeAddress(
     const string& name,
     const string& sourceRegister)
 {
+    if (isGlobalName(name))
+    {
+        out << "    mov QWORD PTR [rip+" << globalLabel(name) << "], "
+            << sourceRegister << "\n";
+        return;
+    }
+
     int offset = getOffset(name);
 
     out << "    mov QWORD PTR [rbp"
@@ -504,11 +919,19 @@ void CodeGenerator::emitLoad(
     ostream& out,
     const IRInstruction& inst)
 {
-    int addressOffset = getOffset(inst.operand1);
+    if (isGlobalName(inst.operand1))
+    {
+        out << "    mov rax, QWORD PTR [rip+"
+            << globalLabel(inst.operand1) << "]\n";
+    }
+    else
+    {
+        int addressOffset = getOffset(inst.operand1);
 
-    out << "    mov rax, QWORD PTR [rbp"
-        << addressOffset
-        << "]\n";
+        out << "    mov rax, QWORD PTR [rbp"
+            << addressOffset
+            << "]\n";
+    }
 
     int resultOffset = getOffset(inst.result);
 
@@ -550,17 +973,30 @@ void CodeGenerator::emitStore(
     ostream& out,
     const IRInstruction& inst)
 {
-    int addressOffset = getOffset(inst.operand1);
+    if (isGlobalName(inst.operand1))
+    {
+        out << "    mov rax, QWORD PTR [rip+"
+            << globalLabel(inst.operand1) << "]\n";
+    }
+    else
+    {
+        int addressOffset = getOffset(inst.operand1);
 
-    out << "    mov rax, QWORD PTR [rbp"
-        << addressOffset
-        << "]\n";
+        out << "    mov rax, QWORD PTR [rbp"
+            << addressOffset
+            << "]\n";
+    }
 
     if (inst.label == "8" || pointerVars.count(inst.operand2))
     {
         if (isNumber(inst.operand2))
         {
             out << "    mov rcx, " << inst.operand2 << "\n";
+        }
+        else if (isGlobalName(inst.operand2))
+        {
+            out << "    mov rcx, QWORD PTR [rip+"
+                << globalLabel(inst.operand2) << "]\n";
         }
         else
         {
@@ -601,6 +1037,10 @@ void CodeGenerator::emitPointerAddress(
     {
         out << "    mov rax, " << inst.operand1 << "\n";
     }
+    else if (isGlobalName(inst.operand1))
+    {
+        emitGlobalLoad(out, inst.operand1, "rax");
+    }
     else
     {
         int baseOffset = getOffset(inst.operand1);
@@ -614,6 +1054,12 @@ void CodeGenerator::emitPointerAddress(
         if (isNumber(inst.operand2))
         {
             out << "    add rax, " << inst.operand2 << "\n";
+        }
+        else if (isGlobalName(inst.operand2))
+        {
+            out << "    movsxd rcx, DWORD PTR [rip+"
+                << globalLabel(inst.operand2) << "]\n";
+            out << "    add rax, rcx\n";
         }
         else
         {
@@ -667,23 +1113,35 @@ void CodeGenerator::emitObjectCopy(
         return;
     }
 
-    int destinationOffset = 0;
-    int sourceOffset = 0;
-
-    auto destination = arrayOffsets.find(inst.result);
-    if (destination != arrayOffsets.end())
-        destinationOffset = destination->second;
+    if (isGlobalName(inst.result))
+        out << "    lea rdi, [rip+" << globalLabel(inst.result) << "]\n";
     else
-        destinationOffset = getOffset(inst.result);
+    {
+        int destinationOffset = 0;
 
-    auto source = arrayOffsets.find(inst.operand1);
-    if (source != arrayOffsets.end())
-        sourceOffset = source->second;
+        auto destination = arrayOffsets.find(inst.result);
+        if (destination != arrayOffsets.end())
+            destinationOffset = destination->second;
+        else
+            destinationOffset = getOffset(inst.result);
+
+        out << "    lea rdi, [rbp" << destinationOffset << "]\n";
+    }
+
+    if (isGlobalName(inst.operand1))
+        out << "    lea rsi, [rip+" << globalLabel(inst.operand1) << "]\n";
     else
-        sourceOffset = getOffset(inst.operand1);
+    {
+        int sourceOffset = 0;
 
-    out << "    lea rdi, [rbp" << destinationOffset << "]\n";
-    out << "    lea rsi, [rbp" << sourceOffset << "]\n";
+        auto source = arrayOffsets.find(inst.operand1);
+        if (source != arrayOffsets.end())
+            sourceOffset = source->second;
+        else
+            sourceOffset = getOffset(inst.operand1);
+
+        out << "    lea rsi, [rbp" << sourceOffset << "]\n";
+    }
     out << "    mov rcx, " << size << "\n";
     out << "    rep movsb\n";
 }
@@ -756,7 +1214,7 @@ void CodeGenerator::emitFunctionAddress(
     ostream& out,
     const IRInstruction& inst)
 {
-    out << "    lea rax, [rip+" << inst.operand1 << "]\n";
+    out << "    lea rax, [rip+" << globalLabel(inst.operand1) << "]\n";
     storeAddress(out, inst.result, "rax");
 }
 
@@ -843,7 +1301,28 @@ void CodeGenerator::emitCallArgument(
         return;
     }
 
-    if (pointerVars.count(operand))
+    if (isStringLabel(operand))
+    {
+        out << "    lea " << argumentRegisters64[index]
+            << ", [rip+" << operand << "]\n";
+    }
+    else if (isGlobalName(operand))
+    {
+        if (pointerVars.count(operand) ||
+            globalWidths[operand] == 8)
+        {
+            emitGlobalLoad(out, operand, "rax");
+            out << "    mov " << argumentRegisters64[index]
+                << ", rax\n";
+        }
+        else
+        {
+            emitGlobalLoad(out, operand, "eax");
+            out << "    mov " << argumentRegisters32[index]
+                << ", eax\n";
+        }
+    }
+    else if (pointerVars.count(operand))
     {
         const char* reg = argumentRegisters64[index];
         if (isNumber(operand))
@@ -1044,10 +1523,31 @@ bool CodeGenerator::generate(
 
 
     // ========================================================
+    // File-scope storage
+    // ========================================================
+
+    collectGlobalDeclarations(instructions);
+    collectStringDeclarations(instructions);
+
+    pointerReturnFunctions.clear();
+    for (const auto& inst : instructions)
+    {
+        if (inst.opcode == IROpcode::FUNCTION_BEGIN &&
+            inst.operand1.find('*') != string::npos)
+        {
+            pointerReturnFunctions.insert(inst.result);
+        }
+    }
+
+    // ========================================================
     // Assembly header
     // ========================================================
 
-    out << ".intel_syntax noprefix\n";
+    out << ".intel_syntax noprefix\n\n";
+
+    emitStringData(out);
+    emitGlobalData(out);
+
     out << ".text\n\n";
 
 
@@ -1123,10 +1623,43 @@ bool CodeGenerator::generate(
 
 
     // ========================================================
-    // Generate main
+    // Generate top-level code as main.
+    //
+    // File-scope declarations alone should not synthesize a main
+    // when the program already defines one.
     // ========================================================
 
-    if (!mainIR.empty())
+    bool hasMainDefinition = false;
+
+    for (const auto& functionIR : functions)
+    {
+        for (const auto& inst : functionIR)
+        {
+            if (inst.opcode == IROpcode::FUNCTION_BEGIN &&
+                inst.result == "main")
+            {
+                hasMainDefinition = true;
+                break;
+            }
+        }
+
+        if (hasMainDefinition)
+            break;
+    }
+
+    bool mainHasStatements = false;
+
+    for (const auto& inst : mainIR)
+    {
+        if (inst.opcode != IROpcode::GLOBAL_DECL &&
+            inst.opcode != IROpcode::STRING_DECL)
+        {
+            mainHasStatements = true;
+            break;
+        }
+    }
+
+    if (mainHasStatements && !hasMainDefinition)
     {
         resetFunctionState();
 
@@ -1160,6 +1693,7 @@ bool CodeGenerator::generate(
         // ====================================================
 
         int argumentIndex = 0;
+        std::vector<std::string> pendingArguments;
 
         for (const auto& inst : mainIR)
         {
@@ -1171,6 +1705,12 @@ bool CodeGenerator::generate(
 
                 case IROpcode::ASSIGN:
                 {
+                    if (isGlobalName(inst.result))
+                    {
+                        emitGlobalStore(out, inst.result, inst.operand1);
+                        break;
+                    }
+
                     int offset = getOffset(inst.result);
                     if (pointerVars.count(inst.result) || pointerVars.count(inst.operand1))
                     {
@@ -1181,6 +1721,10 @@ bool CodeGenerator::generate(
                         else if (isNumber(inst.operand1))
                         {
                             out << "    mov rax, " << inst.operand1 << "\n";
+                        }
+                        else if (isStringLabel(inst.operand1))
+                        {
+                            out << "    lea rax, [rip+" << inst.operand1 << "]\n";
                         }
                         else
                         {
@@ -1696,8 +2240,11 @@ bool CodeGenerator::generate(
                 
                 case IROpcode::ARRAY_DECL:
                 case IROpcode::ALLOC:
+                case IROpcode::GLOBAL_DECL:
+                case IROpcode::STRING_DECL:
                 {
-                    // Storage is reserved in the function prologue.
+                    // Storage is reserved in the function prologue
+                    // or emitted in the data section.
                     break;
                 }
 
@@ -1903,11 +2450,11 @@ case IROpcode::LABEL:
 
                 case IROpcode::ARG:
                 {
-                    emitCallArgument(
-                        out,
-                        inst.operand1,
-                        argumentIndex
-                    );
+                    // Defer loading the argument register until the
+                    // CALL instruction.  Evaluating another call in a
+                    // later argument would otherwise clobber registers
+                    // that were already set up.
+                    pendingArguments.push_back(inst.operand1);
 
                     ++argumentIndex;
                     break;
@@ -1919,7 +2466,24 @@ case IROpcode::LABEL:
 
                 case IROpcode::CALL:
                 {
-                    if (argumentIndex > 6)
+                    int argCount = 0;
+
+                    try
+                    {
+                        argCount = std::stoi(inst.operand1);
+                    }
+                    catch (...)
+                    {
+                        argCount = 0;
+                    }
+
+                    if (argCount < 0)
+                        argCount = 0;
+
+                    if (static_cast<size_t>(argCount) > pendingArguments.size())
+                        argCount = static_cast<int>(pendingArguments.size());
+
+                    if (argCount > 6)
                     {
                         cerr
                             << "Code generation error: "
@@ -1929,6 +2493,30 @@ case IROpcode::LABEL:
                         out.close();
                         return false;
                     }
+
+                    // Load the deferred argument registers now that
+                    // all argument expressions have been evaluated.
+                    // Only the last argCount entries belong to this
+                    // call, which keeps nested calls correct.
+                    size_t argStart =
+                        pendingArguments.size() - static_cast<size_t>(argCount);
+
+                    for (size_t i = argStart; i < pendingArguments.size(); ++i)
+                    {
+                        emitCallArgument(
+                            out,
+                            pendingArguments[i],
+                            static_cast<int>(i - argStart)
+                        );
+                    }
+
+                    pendingArguments.resize(argStart);
+
+                    // System V ABI: AL holds the number of vector
+                    // registers used for variadic calls.  This
+                    // compiler only passes integer/pointer arguments,
+                    // so zero is always correct.
+                    out << "    xor eax, eax\n";
 
                     out << "    call "
                         << inst.label
@@ -1957,7 +2545,24 @@ case IROpcode::LABEL:
 
                 case IROpcode::CALL_INDIRECT:
                 {
-                    if (argumentIndex > 6)
+                    int argCount = 0;
+
+                    try
+                    {
+                        argCount = std::stoi(inst.operand1);
+                    }
+                    catch (...)
+                    {
+                        argCount = 0;
+                    }
+
+                    if (argCount < 0)
+                        argCount = 0;
+
+                    if (static_cast<size_t>(argCount) > pendingArguments.size())
+                        argCount = static_cast<int>(pendingArguments.size());
+
+                    if (argCount > 6)
                     {
                         cerr
                             << "Code generation error: "
@@ -1968,9 +2573,27 @@ case IROpcode::LABEL:
                         return false;
                     }
 
+                    size_t argStart =
+                        pendingArguments.size() - static_cast<size_t>(argCount);
+
+                    for (size_t i = argStart; i < pendingArguments.size(); ++i)
+                    {
+                        emitCallArgument(
+                            out,
+                            pendingArguments[i],
+                            static_cast<int>(i - argStart)
+                        );
+                    }
+
+                    pendingArguments.resize(argStart);
+
                     if (isNumber(inst.operand2))
                     {
                         out << "    mov rax, " << inst.operand2 << "\n";
+                    }
+                    else if (isGlobalName(inst.operand2))
+                    {
+                        emitGlobalLoad(out, inst.operand2, "rax");
                     }
                     else
                     {
@@ -2105,6 +2728,7 @@ case IROpcode::LABEL:
 
         parameterIndex = 0;
         int argumentIndex = 0;
+        std::vector<std::string> pendingArguments;
 
         for (const auto& inst : functionIR)
         {
@@ -2147,6 +2771,12 @@ case IROpcode::LABEL:
 
                 case IROpcode::ASSIGN:
                 {
+                    if (isGlobalName(inst.result))
+                    {
+                        emitGlobalStore(out, inst.result, inst.operand1);
+                        break;
+                    }
+
                     int offset = getOffset(inst.result);
                     if (pointerVars.count(inst.result) || pointerVars.count(inst.operand1))
                     {
@@ -2157,6 +2787,10 @@ case IROpcode::LABEL:
                         else if (isNumber(inst.operand1))
                         {
                             out << "    mov rax, " << inst.operand1 << "\n";
+                        }
+                        else if (isStringLabel(inst.operand1))
+                        {
+                            out << "    lea rax, [rip+" << inst.operand1 << "]\n";
                         }
                         else
                         {
@@ -2654,8 +3288,11 @@ case IROpcode::LABEL:
                 
                 case IROpcode::ARRAY_DECL:
                 case IROpcode::ALLOC:
+                case IROpcode::GLOBAL_DECL:
+                case IROpcode::STRING_DECL:
                 {
-                    // Storage is reserved in the function prologue.
+                    // Storage is reserved in the function prologue
+                    // or emitted in the data section.
                     break;
                 }
 
@@ -2861,11 +3498,11 @@ case IROpcode::LABEL:
 
                 case IROpcode::ARG:
                 {
-                    emitCallArgument(
-                        out,
-                        inst.operand1,
-                        argumentIndex
-                    );
+                    // Defer loading the argument register until the
+                    // CALL instruction.  Evaluating another call in a
+                    // later argument would otherwise clobber registers
+                    // that were already set up.
+                    pendingArguments.push_back(inst.operand1);
 
                     ++argumentIndex;
                     break;
@@ -2877,7 +3514,24 @@ case IROpcode::LABEL:
 
                 case IROpcode::CALL:
                 {
-                    if (argumentIndex > 6)
+                    int argCount = 0;
+
+                    try
+                    {
+                        argCount = std::stoi(inst.operand1);
+                    }
+                    catch (...)
+                    {
+                        argCount = 0;
+                    }
+
+                    if (argCount < 0)
+                        argCount = 0;
+
+                    if (static_cast<size_t>(argCount) > pendingArguments.size())
+                        argCount = static_cast<int>(pendingArguments.size());
+
+                    if (argCount > 6)
                     {
                         cerr
                             << "Code generation error: "
@@ -2887,6 +3541,30 @@ case IROpcode::LABEL:
                         out.close();
                         return false;
                     }
+
+                    // Load the deferred argument registers now that
+                    // all argument expressions have been evaluated.
+                    // Only the last argCount entries belong to this
+                    // call, which keeps nested calls correct.
+                    size_t argStart =
+                        pendingArguments.size() - static_cast<size_t>(argCount);
+
+                    for (size_t i = argStart; i < pendingArguments.size(); ++i)
+                    {
+                        emitCallArgument(
+                            out,
+                            pendingArguments[i],
+                            static_cast<int>(i - argStart)
+                        );
+                    }
+
+                    pendingArguments.resize(argStart);
+
+                    // System V ABI: AL holds the number of vector
+                    // registers used for variadic calls.  This
+                    // compiler only passes integer/pointer arguments,
+                    // so zero is always correct.
+                    out << "    xor eax, eax\n";
 
                     out << "    call "
                         << inst.label
@@ -2915,7 +3593,24 @@ case IROpcode::LABEL:
 
                 case IROpcode::CALL_INDIRECT:
                 {
-                    if (argumentIndex > 6)
+                    int argCount = 0;
+
+                    try
+                    {
+                        argCount = std::stoi(inst.operand1);
+                    }
+                    catch (...)
+                    {
+                        argCount = 0;
+                    }
+
+                    if (argCount < 0)
+                        argCount = 0;
+
+                    if (static_cast<size_t>(argCount) > pendingArguments.size())
+                        argCount = static_cast<int>(pendingArguments.size());
+
+                    if (argCount > 6)
                     {
                         cerr
                             << "Code generation error: "
@@ -2926,9 +3621,27 @@ case IROpcode::LABEL:
                         return false;
                     }
 
+                    size_t argStart =
+                        pendingArguments.size() - static_cast<size_t>(argCount);
+
+                    for (size_t i = argStart; i < pendingArguments.size(); ++i)
+                    {
+                        emitCallArgument(
+                            out,
+                            pendingArguments[i],
+                            static_cast<int>(i - argStart)
+                        );
+                    }
+
+                    pendingArguments.resize(argStart);
+
                     if (isNumber(inst.operand2))
                     {
                         out << "    mov rax, " << inst.operand2 << "\n";
+                    }
+                    else if (isGlobalName(inst.operand2))
+                    {
+                        emitGlobalLoad(out, inst.operand2, "rax");
                     }
                     else
                     {

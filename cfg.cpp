@@ -15,6 +15,8 @@ static std::string opcodeToString(IROpcode op)
     {
         case IROpcode::ASSIGN:         return "=";
         case IROpcode::ARRAY_DECL:     return "ARRAY_DECL";
+        case IROpcode::GLOBAL_DECL:    return "GLOBAL_DECL";
+        case IROpcode::STRING_DECL:    return "STRING_DECL";
         case IROpcode::ADDRESS:        return "ADDRESS";
         case IROpcode::LOAD:           return "LOAD";
         case IROpcode::STORE:          return "STORE";
@@ -66,6 +68,14 @@ static std::string formatInstruction(const IRInstruction& inst)
             break;
         case IROpcode::ARRAY_DECL:
             ss << "ARRAY_DECL " << inst.result << ", " << inst.operand1;
+            break;
+        case IROpcode::GLOBAL_DECL:
+            ss << "GLOBAL_DECL " << inst.result << " : " << inst.operand1
+               << ", size " << inst.operand2;
+            if (!inst.label.empty()) ss << ", init " << inst.label;
+            break;
+        case IROpcode::STRING_DECL:
+            ss << "STRING_DECL " << inst.result << ", size " << inst.operand2;
             break;
         case IROpcode::ADDRESS:
             ss << inst.result << " = ADDRESS " << inst.operand1;

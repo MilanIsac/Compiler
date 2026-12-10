@@ -4,6 +4,7 @@
 #include "ast.h"
 
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 enum class IROpcode {
@@ -12,6 +13,12 @@ enum class IROpcode {
     // Arrays / memory
     ARRAY_DECL,
     ALLOC,
+
+    // File-scope variable with static storage.
+    GLOBAL_DECL,
+
+    // Read-only string literal in .rodata.
+    STRING_DECL,
     ADDRESS,
     PTR_ADDRESS,
     COPY_OBJECT,
@@ -101,6 +108,13 @@ private:
     std::vector<std::string> breakLabels;
     std::vector<std::string> continueLabels;
     std::string currentFuncName;
+
+    // String literal pool: raw bytes -> generated label.
+    int stringCounter;
+    std::unordered_map<std::string, std::string> stringLabels;
+    std::vector<IRInstruction> stringDeclarations;
+
+    std::string stringLabelFor(const std::string& value);
 
     std::string newTemp();
     std::string newLabel();

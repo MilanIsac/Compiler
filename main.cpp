@@ -1,4 +1,5 @@
 #include "lexer.h"
+#include "preprocessor.h"
 #include "parser.h"
 #include "semantic.h"
 #include "ast.h"
@@ -21,6 +22,7 @@ int main(int argc, char* argv[])
 {
     std::string code;
     std::string outputFile = "output.s";
+    std::string sourceName = "<stdin>";
 
     // Read from file if specified, else stdin
     if (argc > 1)
@@ -40,6 +42,7 @@ int main(int argc, char* argv[])
         }
         code = std::string((std::istreambuf_iterator<char>(file)),
                            std::istreambuf_iterator<char>());
+        sourceName = arg1;
 
         for (int i = 2; i < argc; ++i)
         {
@@ -61,6 +64,12 @@ int main(int argc, char* argv[])
         std::cerr << "No input provided!\n";
         return 1;
     }
+
+    // --------------------------------------------------------
+    // 0. Preprocessing
+    // --------------------------------------------------------
+    Preprocessor preprocessor;
+    code = preprocessor.preprocess(code, sourceName);
 
     // --------------------------------------------------------
     // 1. Lexical Analysis

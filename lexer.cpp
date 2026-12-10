@@ -41,7 +41,9 @@ bool Lexer::isKeyword(const std::string& str)
         "signed",
         "long",
         "short",
-        "const"
+        "const",
+        "extern",
+        "static"
     };
 
     return keywords.find(str) != keywords.end();

@@ -2,6 +2,29 @@
 
 #include <iostream>
 #include <algorithm>
+#include <functional>
+
+// ============================================================
+// Flatten an initializer list into its scalar leaves.
+// ============================================================
+
+static void collectInitializerLeaves(
+    ASTNode* node,
+    std::vector<ASTNode*>& leaves)
+{
+    if (!node)
+        return;
+
+    if (node->type == NodeType::INIT_LIST)
+    {
+        for (ASTNode* child : node->children)
+            collectInitializerLeaves(child, leaves);
+
+        return;
+    }
+
+    leaves.push_back(node);
+}
 
 // ============================================================
 // Constructor
@@ -194,9 +217,12 @@ bool SemanticAnalyzer::areTypesCompatible(Type expected, Type actual)
         return true;
     }
 
-    // Pointer to pointer, or null/integer constant to pointer.
+    // Pointer to pointer, null/integer constant to pointer, and
+    // string literals to character pointers.
     if (expected == Type::POINTER &&
-        (actual == Type::POINTER || actual == Type::INT))
+        (actual == Type::POINTER ||
+         actual == Type::INT ||
+         actual == Type::STRING))
     {
         return true;
     }
@@ -288,6 +314,13 @@ SymbolInfo SemanticAnalyzer::lookupSymbol(const std::string& name)
         {
             return it->second;
         }
+    }
+
+    auto globalIt = globalSymbols.find(name);
+
+    if (globalIt != globalSymbols.end())
+    {
+        return globalIt->second;
     }
 
     return SymbolInfo{};
@@ -967,6 +1000,127 @@ void SemanticAnalyzer::collectTypes(const std::vector<ASTNode*>& statements)
 }
 
 // ============================================================
+// Collect file-scope variables
+//
+// This runs before function bodies are analyzed so a function
+// can refer to a global that is declared later in the file.
+// ============================================================
+
+void SemanticAnalyzer::collectGlobals(const std::vector<ASTNode*>& statements)
+{
+    globalSymbols.clear();
+
+    auto addDeclaration = [&](ASTNode* node)
+    {
+        if (!node || !node->left)
+            return;
+
+        std::string name = node->left->value;
+
+        if (node->type == NodeType::VAR_DECL)
+        {
+            std::string typeStr = resolveTypeName(
+                node->value.empty() ? "int" : node->value);
+
+            SymbolInfo info;
+            info.type = stringToType(typeStr);
+            info.typeStr = typeStr;
+            info.isPointer = (info.type == Type::POINTER);
+            info.isAggregate = isAggregateType(typeStr);
+            info.objectSize = info.isAggregate ? typeSize(typeStr) : 0;
+            info.elementSize = 4;
+
+            if (info.isPointer)
+            {
+                info.pointsTo = stringToType(baseTypeString(typeStr));
+            }
+
+            globalSymbols[name] = info;
+        }
+        else if (node->type == NodeType::ARRAY_DECL)
+        {
+            std::string typeStr = resolveTypeName(
+                node->value.empty() ? "int" : node->value);
+
+            std::vector<int> dims = node->dims;
+
+            if (dims.empty() && node->right)
+            {
+                try
+                {
+                    dims.push_back(std::stoi(node->right->value));
+                }
+                catch (...)
+                {
+                    dims.push_back(0);
+                }
+            }
+
+            if (!dims.empty() && dims[0] <= 0 &&
+                node->third && node->third->type == NodeType::INIT_LIST)
+            {
+                dims[0] = static_cast<int>(node->third->children.size());
+            }
+
+            int total = 1;
+
+            for (int dimension : dims)
+            {
+                if (dimension <= 0)
+                {
+                    total = 0;
+                    break;
+                }
+
+                total *= dimension;
+            }
+
+            int elementSize = typeSize(typeStr);
+
+            SymbolInfo info;
+            info.type = stringToType(typeStr);
+            info.typeStr = typeStr;
+            info.isArray = true;
+            info.arraySize = total;
+            info.dims = dims;
+            info.elementSize = elementSize;
+            info.objectSize = total * elementSize;
+
+            globalSymbols[name] = info;
+        }
+    };
+
+    for (ASTNode* node : statements)
+    {
+        if (!node)
+            continue;
+
+        if (node->type == NodeType::VAR_DECL ||
+            node->type == NodeType::ARRAY_DECL)
+        {
+            if (node->isGlobal)
+                addDeclaration(node);
+        }
+        else if (
+            node->type == NodeType::STRUCT_DECL ||
+            node->type == NodeType::UNION_DECL ||
+            node->type == NodeType::ENUM_DECL ||
+            node->type == NodeType::TYPEDEF_DECL)
+        {
+            if (node->left && node->left->type == NodeType::BLOCK)
+            {
+                for (ASTNode* child : node->left->children)
+                    addDeclaration(child);
+            }
+            else if (node->left)
+            {
+                addDeclaration(node->left);
+            }
+        }
+    }
+}
+
+// ============================================================
 // Analyze program
 // ============================================================
 
@@ -991,7 +1145,10 @@ bool SemanticAnalyzer::analyze(const std::vector<ASTNode*>& statements)
     // 1. Collect all user-defined types (struct/union/enum/typedef)
     collectTypes(statements);
 
-    // 2. Collect all function signatures first (allows mutual recursion)
+    // 2. Collect file-scope variables declared anywhere in the file
+    collectGlobals(statements);
+
+    // 3. Collect all function signatures first (allows mutual recursion)
     collectFunctions(statements);
 
     // 3. Analyze all top-level statements / function definitions
@@ -1039,17 +1196,7 @@ void SemanticAnalyzer::collectFunctions(const std::vector<ASTNode*>& statements)
         }
 
         std::string functionName = node->value;
-
-        if (functionTable.find(functionName) != functionTable.end())
-        {
-            std::cerr
-                << "Semantic error: function '"
-                << functionName
-                << "' is already declared.\n";
-
-            ++errorCount;
-            continue;
-        }
+        bool isDefinition = (node->left != nullptr);
 
         FunctionInfo info;
 
@@ -1063,6 +1210,9 @@ void SemanticAnalyzer::collectFunctions(const std::vector<ASTNode*>& statements)
             info.returnTypeStr = "int";
             info.returnType = Type::INT;
         }
+
+        info.variadic = node->isVariadic;
+        info.defined = isDefinition;
 
         for (ASTNode* parameter : node->children)
         {
@@ -1093,24 +1243,54 @@ void SemanticAnalyzer::collectFunctions(const std::vector<ASTNode*>& statements)
                 ++errorCount;
             }
 
-            for (const std::string& existingName : info.parameterNames)
+            // Unnamed parameters are allowed in prototypes.
+            if (!parameterName.empty())
             {
-                if (existingName == parameterName)
+                for (const std::string& existingName : info.parameterNames)
                 {
-                    std::cerr
-                        << "Semantic error: parameter '"
-                        << parameterName
-                        << "' appears more than once in function '"
-                        << functionName
-                        << "'.\n";
+                    if (existingName == parameterName)
+                    {
+                        std::cerr
+                            << "Semantic error: parameter '"
+                            << parameterName
+                            << "' appears more than once in function '"
+                            << functionName
+                            << "'.\n";
 
-                    ++errorCount;
+                        ++errorCount;
+                    }
                 }
             }
 
             info.parameterNames.push_back(parameterName);
             info.parameterTypes.push_back(paramType);
             info.parameterTypeStrings.push_back(parameterTypeStr);
+        }
+
+        auto existing = functionTable.find(functionName);
+
+        if (existing != functionTable.end())
+        {
+            // Two definitions of the same function are invalid.
+            if (existing->second.defined && isDefinition)
+            {
+                std::cerr
+                    << "Semantic error: function '"
+                    << functionName
+                    << "' is already defined.\n";
+
+                ++errorCount;
+                continue;
+            }
+
+            // A prototype never overrides a definition.
+            if (existing->second.defined && !isDefinition)
+            {
+                continue;
+            }
+
+            // Otherwise the new declaration (prototype or the
+            // definition replacing an earlier prototype) wins.
         }
 
         functionTable[functionName] = info;
@@ -1124,6 +1304,12 @@ void SemanticAnalyzer::collectFunctions(const std::vector<ASTNode*>& statements)
 void SemanticAnalyzer::analyzeFunction(ASTNode* node)
 {
     if (!node)
+    {
+        return;
+    }
+
+    // Prototype only: nothing to analyze.
+    if (!node->left)
     {
         return;
     }
@@ -1374,6 +1560,52 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
                 }
             }
 
+            // ----------------------------------------------------
+            // Constant initializers for file-scope variables.
+            // ----------------------------------------------------
+            if (node->isGlobal)
+            {
+                if (node->right)
+                {
+                    long long value = 0;
+
+                    if (evaluateConstantInt(node->right, value))
+                    {
+                        node->hasConstValue = true;
+                        node->constValue = value;
+                    }
+                }
+
+                if (node->third &&
+                    node->third->type == NodeType::INIT_LIST)
+                {
+                    std::vector<ASTNode*> leaves;
+                    collectInitializerLeaves(node->third, leaves);
+
+                    bool allConstant = true;
+
+                    for (ASTNode* leaf : leaves)
+                    {
+                        long long value = 0;
+
+                        if (!evaluateConstantInt(leaf, value))
+                        {
+                            allConstant = false;
+                            break;
+                        }
+
+                        node->constValues.push_back(value);
+                        node->constOffsets.push_back(leaf->memberOffset);
+                        node->constWidths.push_back(
+                            typeSize(leaf->memberType.empty()
+                                         ? declaredTypeStr
+                                         : leaf->memberType));
+                    }
+
+                    node->hasConstValues = allConstant;
+                }
+            }
+
             break;
         }
 
@@ -1493,6 +1725,37 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
                     dims,
                     0,
                     0);
+            }
+
+            // Constant initializer data for a file-scope array.
+            if (node->isGlobal &&
+                node->third &&
+                node->third->type == NodeType::INIT_LIST)
+            {
+                std::vector<ASTNode*> leaves;
+                collectInitializerLeaves(node->third, leaves);
+
+                bool allConstant = true;
+
+                for (ASTNode* leaf : leaves)
+                {
+                    long long value = 0;
+
+                    if (!evaluateConstantInt(leaf, value))
+                    {
+                        allConstant = false;
+                        break;
+                    }
+
+                    node->constValues.push_back(value);
+                    node->constOffsets.push_back(leaf->memberOffset);
+                    node->constWidths.push_back(
+                        typeSize(leaf->memberType.empty()
+                                     ? elementTypeStr
+                                     : leaf->memberType));
+                }
+
+                node->hasConstValues = allConstant;
             }
 
             break;
@@ -2863,7 +3126,18 @@ Type SemanticAnalyzer::evaluateNodeType(ASTNode* node)
 
             const FunctionInfo& function = functionIt->second;
 
-            if (node->children.size() != function.parameterTypes.size())
+            bool validCount =
+                node->children.size() == function.parameterTypes.size();
+
+            // Variadic functions accept any number of extra
+            // arguments after the named parameters.
+            if (function.variadic &&
+                node->children.size() >= function.parameterTypes.size())
+            {
+                validCount = true;
+            }
+
+            if (!validCount)
             {
                 std::cerr
                     << "Semantic error: function '"

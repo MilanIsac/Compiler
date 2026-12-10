@@ -725,7 +725,9 @@ static bool eliminateDeadCode(
         // --------------------------------------------------------
 
         if (inst.opcode == IROpcode::FUNCTION_BEGIN ||
-            inst.opcode == IROpcode::FUNCTION_END)
+            inst.opcode == IROpcode::FUNCTION_END ||
+            inst.opcode == IROpcode::GLOBAL_DECL ||
+            inst.opcode == IROpcode::STRING_DECL)
         {
             newIR.push_back(inst);
             continue;

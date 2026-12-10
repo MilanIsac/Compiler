@@ -68,12 +68,95 @@ static bool isFunctionPointerTypeString(const std::string& type)
 }
 
 // ============================================================
+// Size of a scalar object in bytes
+// ============================================================
+
+static int scalarObjectSize(const std::string& type)
+{
+    if (type.find('*') != std::string::npos ||
+        type.find("(*)") != std::string::npos)
+    {
+        return 8;
+    }
+
+    if (type.find("char") != std::string::npos)
+        return 1;
+
+    if (type.find("short") != std::string::npos)
+        return 2;
+
+    if (type.find("long") != std::string::npos ||
+        type == "double")
+        return 8;
+
+    return 4;
+}
+
+// ============================================================
+// Serialize a constant initializer list for GLOBAL_DECL.
+// ============================================================
+
+static std::string joinConstants(const std::vector<long long>& values)
+{
+    std::string result;
+
+    for (size_t i = 0; i < values.size(); ++i)
+    {
+        if (i > 0)
+            result += ",";
+
+        result += std::to_string(values[i]);
+    }
+
+    return result;
+}
+
+// ============================================================
+// Serialize a constant initializer with its byte offset and
+// field width:  offset:width:value,...
+//
+// Codegen uses the offsets to account for struct padding and
+// nested aggregate layout.
+// ============================================================
+
+static std::string joinConstantEntries(ASTNode* node)
+{
+    std::string result;
+
+    for (size_t i = 0; i < node->constValues.size(); ++i)
+    {
+        if (i > 0)
+            result += ",";
+
+        int offset = i < node->constOffsets.size()
+                         ? node->constOffsets[i]
+                         : static_cast<int>(i) * 4;
+
+        int width = i < node->constWidths.size()
+                        ? node->constWidths[i]
+                        : 4;
+
+        if (width <= 0)
+            width = 4;
+
+        result += std::to_string(offset);
+        result += ":";
+        result += std::to_string(width);
+        result += ":";
+        result += std::to_string(node->constValues[i]);
+    }
+
+    return result;
+}
+
+// ============================================================
 // Constructor
 // ============================================================
 
 IRGenerator::IRGenerator()
     : tempCounter(0),
-      labelCounter(0)
+      labelCounter(0),
+      stringCounter(0)
 {
 }
 
@@ -93,6 +176,32 @@ std::string IRGenerator::newTemp()
 std::string IRGenerator::newLabel()
 {
     return "L" + std::to_string(++labelCounter);
+}
+
+// ============================================================
+// String literal pool
+// ============================================================
+
+std::string IRGenerator::stringLabelFor(const std::string& value)
+{
+    auto existing = stringLabels.find(value);
+
+    if (existing != stringLabels.end())
+        return existing->second;
+
+    std::string label = ".LSTR" + std::to_string(++stringCounter);
+
+    stringLabels[value] = label;
+
+    stringDeclarations.push_back({
+        IROpcode::STRING_DECL,
+        label,
+        value,
+        std::to_string(static_cast<long long>(value.size() + 1)),
+        ""
+    });
+
+    return label;
 }
 
 // ============================================================
@@ -126,10 +235,14 @@ std::string IRGenerator::generateExpression(ASTNode* node)
 
     // Simple values
     if (node->type == NodeType::NUMBER ||
-        node->type == NodeType::IDENTIFIER ||
-        node->type == NodeType::STRING_LITERAL)
+        node->type == NodeType::IDENTIFIER)
     {
         return node->value;
+    }
+
+    if (node->type == NodeType::STRING_LITERAL)
+    {
+        return stringLabelFor(node->value);
     }
 
     if (node->type == NodeType::BOOL_LITERAL)
@@ -1111,6 +1224,11 @@ void IRGenerator::generate(ASTNode* node)
 
     if (node->type == NodeType::FUNCTION)
     {
+        // A prototype / forward declaration has no body and
+        // produces no code.
+        if (!node->left)
+            return;
+
         currentFuncName = node->value;
         /*
             AST representation:
@@ -1252,6 +1370,46 @@ void IRGenerator::generate(ASTNode* node)
         if (total <= 0)
             return;
 
+        // ----------------------------------------------------
+        // File-scope array: emit static storage.
+        // ----------------------------------------------------
+        if (node->isGlobal)
+        {
+            // A pure 'extern' declaration has no storage of its
+            // own; the definition lives in another translation unit.
+            if (node->isExtern && !node->third)
+            {
+                instructions.push_back({
+                    IROpcode::GLOBAL_DECL,
+                    node->left->value,
+                    node->value,
+                    "0",
+                    ""
+                });
+
+                return;
+            }
+
+            int size = node->size > 0
+                           ? node->size
+                           : total * scalarObjectSize(node->value);
+
+            std::string initializer;
+
+            if (node->hasConstValues)
+                initializer = joinConstantEntries(node);
+
+            instructions.push_back({
+                IROpcode::GLOBAL_DECL,
+                node->left->value,
+                node->value,
+                std::to_string(size),
+                initializer
+            });
+
+            return;
+        }
+
         // ARRAY_DECL reserves storage in 4-byte units.  Use the
         // full byte size so arrays of structs or chars are sized
         // correctly.
@@ -1292,6 +1450,48 @@ void IRGenerator::generate(ASTNode* node)
 
         std::string name = node->left->value;
         std::string typeStr = node->value;
+
+        // ----------------------------------------------------
+        // File-scope variable: emit static storage.
+        // ----------------------------------------------------
+        if (node->isGlobal)
+        {
+            // A pure 'extern' declaration has no storage of its
+            // own; the definition lives in another translation unit.
+            if (node->isExtern && !node->right && !node->third)
+            {
+                instructions.push_back({
+                    IROpcode::GLOBAL_DECL,
+                    name,
+                    typeStr,
+                    "0",
+                    ""
+                });
+
+                return;
+            }
+
+            int size = node->size > 0
+                           ? node->size
+                           : scalarObjectSize(typeStr);
+
+            std::string initializer;
+
+            if (node->hasConstValues)
+                initializer = joinConstantEntries(node);
+            else if (node->hasConstValue)
+                initializer = std::to_string(node->constValue);
+
+            instructions.push_back({
+                IROpcode::GLOBAL_DECL,
+                name,
+                typeStr,
+                std::to_string(size),
+                initializer
+            });
+
+            return;
+        }
 
         // ----------------------------------------------------
         // Struct / union variable: reserve object storage and
@@ -1834,13 +2034,26 @@ std::vector<IRInstruction> IRGenerator::generate(
 )
 {
     instructions.clear();
+    stringLabels.clear();
+    stringDeclarations.clear();
 
     tempCounter = 0;
     labelCounter = 0;
+    stringCounter = 0;
 
     for (ASTNode* node : nodes)
     {
         generate(node);
+    }
+
+    // String literals live in read-only storage and must be
+    // emitted before code.
+    if (!stringDeclarations.empty())
+    {
+        instructions.insert(
+            instructions.begin(),
+            stringDeclarations.begin(),
+            stringDeclarations.end());
     }
 
     return instructions;
@@ -1894,6 +2107,28 @@ void printIR(
                     << inst.result
                     << ", "
                     << inst.operand1;
+                break;
+
+            case IROpcode::GLOBAL_DECL:
+                std::cout
+                    << "GLOBAL_DECL "
+                    << inst.result
+                    << " : "
+                    << inst.operand1
+                    << ", size "
+                    << inst.operand2;
+
+                if (!inst.label.empty())
+                    std::cout << ", init " << inst.label;
+
+                break;
+
+            case IROpcode::STRING_DECL:
+                std::cout
+                    << "STRING_DECL "
+                    << inst.result
+                    << ", size "
+                    << inst.operand2;
                 break;
 
             case IROpcode::ADDRESS:

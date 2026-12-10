@@ -100,6 +100,27 @@ struct ASTNode
     bool indirectCall;
     bool throughPointer;
 
+    // --------------------------------------------------------
+    // Declaration / constant metadata
+    //
+    // isGlobal       -> file-scope variable (static storage)
+    // isVariadic     -> function declared with '...'
+    // hasConstValue  -> global scalar has a constant initializer
+    // constValue     -> value of that initializer
+    // hasConstValues -> global array/aggregate has a constant
+    //                   initializer list
+    // constValues    -> flattened constant initializer values
+    // --------------------------------------------------------
+    bool isGlobal;
+    bool isExtern;
+    bool isVariadic;
+    bool hasConstValue;
+    long long constValue;
+    bool hasConstValues;
+    std::vector<long long> constValues;
+    std::vector<int> constOffsets;
+    std::vector<int> constWidths;
+
     ASTNode(NodeType t, const std::string& v = "")
         : type(t),
           value(v),
@@ -113,7 +134,13 @@ struct ASTNode
           memberOffset(0),
           isAggregate(false),
           indirectCall(false),
-          throughPointer(false)
+          throughPointer(false),
+          isGlobal(false),
+          isExtern(false),
+          isVariadic(false),
+          hasConstValue(false),
+          constValue(0),
+          hasConstValues(false)
     {
     }
 };
@@ -151,6 +178,15 @@ inline ASTNode* cloneAST(const ASTNode* node)
     copy->isAggregate = node->isAggregate;
     copy->indirectCall = node->indirectCall;
     copy->throughPointer = node->throughPointer;
+    copy->isGlobal = node->isGlobal;
+    copy->isExtern = node->isExtern;
+    copy->isVariadic = node->isVariadic;
+    copy->hasConstValue = node->hasConstValue;
+    copy->constValue = node->constValue;
+    copy->hasConstValues = node->hasConstValues;
+    copy->constValues = node->constValues;
+    copy->constOffsets = node->constOffsets;
+    copy->constWidths = node->constWidths;
     copy->left = cloneAST(node->left);
     copy->right = cloneAST(node->right);
     copy->third = cloneAST(node->third);

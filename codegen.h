@@ -20,7 +20,51 @@ private:
 
     // Set of variables and temporaries that hold 64-bit pointers
     std::unordered_set<std::string> pointerVars;
+
+    // Functions whose return type is a pointer.
+    std::unordered_set<std::string> pointerReturnFunctions;
     bool usesPrint = false;
+
+    // File-scope (static storage) variables.
+    std::unordered_set<std::string> globalNames;
+    std::unordered_map<std::string, int> globalSizes;
+    std::unordered_map<std::string, int> globalWidths;
+    std::unordered_map<std::string, std::string> globalInitializers;
+
+    // Read-only string literals.
+    std::unordered_set<std::string> stringLabels;
+    std::unordered_map<std::string, std::string> stringValues;
+
+    bool isGlobalName(const std::string& name) const;
+    bool isStringLabel(const std::string& name) const;
+
+    // Internal assembler label for a C global.  Mangling avoids
+    // clashes with assembler register names such as 'ch' or 'ax'.
+    static std::string globalLabel(const std::string& name);
+
+    void collectStringDeclarations(
+        const std::vector<IRInstruction>& instructions
+    );
+
+    void emitStringData(std::ostream& out);
+
+    void collectGlobalDeclarations(
+        const std::vector<IRInstruction>& instructions
+    );
+
+    void emitGlobalData(std::ostream& out);
+
+    void emitGlobalLoad(
+        std::ostream& out,
+        const std::string& name,
+        const std::string& targetRegister
+    );
+
+    void emitGlobalStore(
+        std::ostream& out,
+        const std::string& name,
+        const std::string& operand
+    );
 
     // Current stack size in bytes.
     int stackSize;

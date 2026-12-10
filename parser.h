@@ -16,6 +16,12 @@ private:
     std::unordered_map<std::string, std::string> typedefNames;
     int anonymousTypeCounter;
 
+    // True while parsing a file-scope declaration.
+    bool topLevel;
+
+    // True when the current declaration begins with 'extern'.
+    bool pendingExtern;
+
     // ========================================================
     // Token helpers
     // ========================================================
