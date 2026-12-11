@@ -4,6 +4,8 @@
 #include <iostream>
 #include <cstdlib>
 #include <cctype>
+#include <cstring>
+#include <cstdint>
 #include <algorithm>
 
 using namespace std;
@@ -18,7 +20,8 @@ CodeGenerator::CodeGenerator()
       currentFunction(""),
       currentFunctionExit(""),
       insideFunction(false),
-      parameterIndex(0)
+      parameterIndex(0),
+      parameterFloatIndex(0)
 {
 }
 
@@ -50,6 +53,168 @@ bool CodeGenerator::isNumber(const string& value) const
     }
 
     return true;
+}
+
+// ============================================================
+// Floating-point helpers
+// ============================================================
+
+bool CodeGenerator::isFloatLiteral(const string& value) const
+{
+    if (value.empty())
+        return false;
+
+    // Plain integer literals are converted by the integer paths.
+    // Only a decimal point or an exponent makes a literal floating.
+    if (value.find('.') == string::npos &&
+        value.find('e') == string::npos &&
+        value.find('E') == string::npos)
+    {
+        return false;
+    }
+
+    char* end = nullptr;
+    std::strtod(value.c_str(), &end);
+
+    return end != value.c_str() && *end == '\0';
+}
+
+bool CodeGenerator::isFloatingType(const string& type) const
+{
+    if (type.find('*') != string::npos)
+        return false;
+
+    return type.find("float") != string::npos ||
+           type.find("double") != string::npos;
+}
+
+bool CodeGenerator::isDoubleType(const string& type) const
+{
+    return isFloatingType(type) &&
+           type.find("double") != string::npos;
+}
+
+static uint64_t doubleBitPattern(double value)
+{
+    uint64_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+static uint32_t floatBitPattern(float value)
+{
+    uint32_t bits = 0;
+    std::memcpy(&bits, &value, sizeof(bits));
+    return bits;
+}
+
+// Load a floating-point operand into an XMM register.  The IR
+// guarantees that both operands of a floating operation have the
+// same type, but integer literals are still accepted as a fallback
+// and converted on the fly.
+void CodeGenerator::emitFloatOperand(
+    ostream& out,
+    const string& operand,
+    const string& type,
+    const string& xmmRegister)
+{
+    bool isDouble = isDoubleType(type);
+    const char* memorySize = isDouble ? "QWORD" : "DWORD";
+    const char* moveSuffix = isDouble ? "sd" : "ss";
+
+    if (operand.empty())
+    {
+        out << "    pxor " << xmmRegister << ", " << xmmRegister << "\n";
+        return;
+    }
+
+    if (isNumber(operand))
+    {
+        out << "    mov eax, " << operand << "\n";
+        out << "    cvtsi2" << moveSuffix << " " << xmmRegister << ", eax\n";
+        return;
+    }
+
+    if (isFloatLiteral(operand))
+    {
+        try
+        {
+            double number = std::stod(operand);
+
+            if (isDouble)
+            {
+                out << "    mov rax, "
+                    << doubleBitPattern(number) << "\n";
+                out << "    movq " << xmmRegister << ", rax\n";
+            }
+            else
+            {
+                out << "    mov eax, "
+                    << floatBitPattern(static_cast<float>(number)) << "\n";
+                out << "    movd " << xmmRegister << ", eax\n";
+            }
+        }
+        catch (...)
+        {
+            out << "    pxor " << xmmRegister << ", " << xmmRegister << "\n";
+        }
+
+        return;
+    }
+
+    if (isGlobalName(operand))
+    {
+        out << "    mov" << moveSuffix << " " << xmmRegister
+            << ", " << memorySize << " PTR [rip+"
+            << globalLabel(operand) << "]\n";
+        return;
+    }
+
+    int offset = getOffset(operand);
+    out << "    mov" << moveSuffix << " " << xmmRegister
+        << ", " << memorySize << " PTR [rbp" << offset << "]\n";
+}
+
+// Store the XMM register into a floating-point local/global.
+void CodeGenerator::emitFloatStore(
+    ostream& out,
+    const string& name,
+    const string& type,
+    const string& xmmRegister)
+{
+    bool isDouble = isDoubleType(type);
+    const char* memorySize = isDouble ? "QWORD" : "DWORD";
+    const char* moveSuffix = isDouble ? "sd" : "ss";
+
+    if (isGlobalName(name))
+    {
+        out << "    mov" << moveSuffix << " " << memorySize
+            << " PTR [rip+" << globalLabel(name) << "], "
+            << xmmRegister << "\n";
+        return;
+    }
+
+    int offset = getOffset(name);
+    out << "    mov" << moveSuffix << " " << memorySize
+        << " PTR [rbp" << offset << "], "
+        << xmmRegister << "\n";
+}
+
+void CodeGenerator::emitFloatBinary(
+    ostream& out,
+    const IRInstruction& inst,
+    const string& doubleOp,
+    const string& floatOp)
+{
+    bool isDouble = isDoubleType(inst.valueType);
+
+    emitFloatOperand(out, inst.operand1, inst.valueType, "xmm0");
+    emitFloatOperand(out, inst.operand2, inst.valueType, "xmm1");
+
+    out << "    " << (isDouble ? doubleOp : floatOp)
+        << " xmm0, xmm1\n";
+
+    emitFloatStore(out, inst.result, inst.valueType, "xmm0");
 }
 
 
@@ -987,6 +1152,46 @@ void CodeGenerator::emitStore(
             << "]\n";
     }
 
+    // A floating-point literal stored directly into memory (array
+    // or struct member) needs its IEEE-754 bit pattern.
+    if (isFloatLiteral(inst.operand2) && !pointerVars.count(inst.operand2))
+    {
+        try
+        {
+            double number = std::stod(inst.operand2);
+
+            if (inst.label == "8")
+            {
+                out << "    mov rcx, " << doubleBitPattern(number) << "\n";
+                out << "    mov QWORD PTR [rax], rcx\n";
+            }
+            else if (inst.label == "1" || inst.label == "2")
+            {
+                emitOperand(
+                    out,
+                    std::to_string(static_cast<long long>(number)),
+                    "ecx");
+                out << "    mov "
+                    << (inst.label == "1" ? "BYTE" : "WORD")
+                    << " PTR [rax], "
+                    << (inst.label == "1" ? "cl" : "cx")
+                    << "\n";
+            }
+            else
+            {
+                out << "    mov ecx, "
+                    << floatBitPattern(static_cast<float>(number))
+                    << "\n";
+                out << "    mov DWORD PTR [rax], ecx\n";
+            }
+        }
+        catch (...)
+        {
+        }
+
+        return;
+    }
+
     if (inst.label == "8" || pointerVars.count(inst.operand2))
     {
         if (isNumber(inst.operand2))
@@ -1154,6 +1359,103 @@ void CodeGenerator::emitCast(
     ostream& out,
     const IRInstruction& inst)
 {
+    // ========================================================
+    // Floating-point conversions
+    // ========================================================
+
+    const string& targetType = inst.operand2;
+    const string& sourceType = inst.valueType;
+
+    bool targetFloating = isFloatingType(targetType);
+    bool sourceFloating =
+        !sourceType.empty() && isFloatingType(sourceType);
+
+    if (targetFloating || sourceFloating)
+    {
+        int resultOffset = getOffset(inst.result);
+
+        bool targetDouble = isDoubleType(targetType);
+
+        // ------------------------------------------------
+        // float <-> double
+        // ------------------------------------------------
+        if (targetFloating && sourceFloating)
+        {
+            bool sourceDouble = isDoubleType(sourceType);
+
+            emitFloatOperand(out, inst.operand1, sourceType, "xmm0");
+
+            if (targetDouble && !sourceDouble)
+                out << "    cvtss2sd xmm0, xmm0\n";
+            else if (!targetDouble && sourceDouble)
+                out << "    cvtsd2ss xmm0, xmm0\n";
+
+            emitFloatStore(out, inst.result, targetType, "xmm0");
+            return;
+        }
+
+        // ------------------------------------------------
+        // integer -> floating point
+        // ------------------------------------------------
+        if (targetFloating)
+        {
+            bool sourceWide =
+                sourceType.find("long") != string::npos ||
+                sourceType.find('*') != string::npos ||
+                sourceType.find("(*)") != string::npos;
+
+            if (isNumber(inst.operand1))
+            {
+                out << "    mov " << (sourceWide ? "rax" : "eax")
+                    << ", " << inst.operand1 << "\n";
+            }
+            else if (isGlobalName(inst.operand1))
+            {
+                emitGlobalLoad(
+                    out,
+                    inst.operand1,
+                    sourceWide ? "rax" : "eax");
+            }
+            else
+            {
+                int sourceOffset = getOffset(inst.operand1);
+                out << "    mov " << (sourceWide ? "rax" : "eax")
+                    << ", " << (sourceWide ? "QWORD" : "DWORD")
+                    << " PTR [rbp" << sourceOffset << "]\n";
+            }
+
+            out << "    cvtsi2"
+                << (targetDouble ? "sd" : "ss")
+                << " xmm0, " << (sourceWide ? "rax" : "eax") << "\n";
+
+            emitFloatStore(out, inst.result, targetType, "xmm0");
+            return;
+        }
+
+        // ------------------------------------------------
+        // floating point -> integer
+        // ------------------------------------------------
+        emitFloatOperand(out, inst.operand1, sourceType, "xmm0");
+
+        bool targetWide =
+            targetType.find("long") != string::npos ||
+            targetType.find('*') != string::npos;
+
+        out << "    cvtt"
+            << (isDoubleType(sourceType) ? "sd" : "ss")
+            << "2si " << (targetWide ? "rax" : "eax")
+            << ", xmm0\n";
+
+        if (targetWide)
+            out << "    mov QWORD PTR [rbp"
+                << resultOffset << "], rax\n";
+        else
+            out << "    mov DWORD PTR [rbp"
+                << resultOffset << "], eax\n";
+
+        return;
+    }
+
     bool targetPointer =
         inst.operand2.find('*') != string::npos;
 
@@ -1214,7 +1516,8 @@ void CodeGenerator::emitFunctionAddress(
     ostream& out,
     const IRInstruction& inst)
 {
-    out << "    lea rax, [rip+" << globalLabel(inst.operand1) << "]\n";
+    // Functions are emitted with their C name (no global mangling).
+    out << "    lea rax, [rip+" << inst.operand1 << "]\n";
     storeAddress(out, inst.result, "rax");
 }
 
@@ -1227,9 +1530,51 @@ void CodeGenerator::emitComparisonJump(
     IROpcode opcode,
     const string& operand1,
     const string& operand2,
-    const string& label
+    const string& label,
+    const string& type
 )
 {
+    if (isFloatingType(type))
+    {
+        emitFloatOperand(out, operand1, type, "xmm0");
+        emitFloatOperand(out, operand2, type, "xmm1");
+
+        out << "    ucomis" << (isDoubleType(type) ? "d" : "s")
+            << " xmm0, xmm1\n";
+
+        switch (opcode)
+        {
+            case IROpcode::JUMP_IF_EQ:
+                out << "    je " << label << "\n";
+                break;
+
+            case IROpcode::JUMP_IF_NE:
+                out << "    jne " << label << "\n";
+                break;
+
+            case IROpcode::JUMP_IF_LT:
+                out << "    jb " << label << "\n";
+                break;
+
+            case IROpcode::JUMP_IF_LE:
+                out << "    jbe " << label << "\n";
+                break;
+
+            case IROpcode::JUMP_IF_GT:
+                out << "    ja " << label << "\n";
+                break;
+
+            case IROpcode::JUMP_IF_GE:
+                out << "    jae " << label << "\n";
+                break;
+
+            default:
+                break;
+        }
+
+        return;
+    }
+
     emitOperand(out, operand1, "eax");
     emitOperand(out, operand2, "ecx");
 
@@ -1269,9 +1614,55 @@ void CodeGenerator::emitComparisonJump(
 void CodeGenerator::emitCallArgument(
     std::ostream& out,
     const std::string& operand,
-    int index
+    const std::string& type,
+    int index,
+    bool promoteToDouble,
+    bool narrowToFloat
 )
 {
+    if (isFloatingType(type))
+    {
+        static const char* floatRegisters[] =
+        {
+            "xmm0", "xmm1", "xmm2", "xmm3",
+            "xmm4", "xmm5", "xmm6", "xmm7"
+        };
+
+        if (index >= 0 && index < 8)
+        {
+            emitFloatOperand(out, operand, type, floatRegisters[index]);
+
+            // Convert the argument to the declared parameter type.
+            if (narrowToFloat && isDoubleType(type))
+            {
+                out << "    cvtsd2ss "
+                    << floatRegisters[index]
+                    << ", "
+                    << floatRegisters[index]
+                    << "\n";
+            }
+            // Default argument promotion: a float passed to a
+            // variadic (or double) parameter becomes a double.
+            else if (promoteToDouble && !isDoubleType(type))
+            {
+                out << "    cvtss2sd "
+                    << floatRegisters[index]
+                    << ", "
+                    << floatRegisters[index]
+                    << "\n";
+            }
+        }
+        else
+        {
+            std::cerr
+                << "Code generation error: "
+                << "more than 8 floating-point arguments are not "
+                << "supported yet.\n";
+        }
+
+        return;
+    }
+
     static const char* argumentRegisters32[] =
     {
         "edi",
@@ -1501,6 +1892,50 @@ void CodeGenerator::emitParameterMove(
 
 
 // ============================================================
+// Move a floating-point parameter from its ABI register into
+// the function's stack slot.
+//
+// System V AMD64 vector argument registers:
+//
+// arg1 -> xmm0
+// ...
+// arg8 -> xmm7
+// ============================================================
+
+void CodeGenerator::emitFloatParameterMove(
+    ostream& out,
+    const string& parameterName,
+    int index,
+    const string& type
+)
+{
+    static const char* floatRegisters[] =
+    {
+        "xmm0", "xmm1", "xmm2", "xmm3",
+        "xmm4", "xmm5", "xmm6", "xmm7"
+    };
+
+    if (index < 0 || index >= 8)
+    {
+        cerr
+            << "Error: more than 8 floating-point parameters "
+            << "are currently unsupported.\n";
+
+        return;
+    }
+
+    int offset = getOffset(parameterName);
+
+    bool isDouble = isDoubleType(type);
+
+    out << "    mov" << (isDouble ? "sd" : "ss")
+        << " " << (isDouble ? "QWORD" : "DWORD")
+        << " PTR [rbp" << offset << "], "
+        << floatRegisters[index] << "\n";
+}
+
+
+// ============================================================
 // Main code generation function
 // ============================================================
 
@@ -1530,12 +1965,33 @@ bool CodeGenerator::generate(
     collectStringDeclarations(instructions);
 
     pointerReturnFunctions.clear();
+    functionParameterTypes.clear();
+
+    std::string parameterFunction;
+
     for (const auto& inst : instructions)
     {
-        if (inst.opcode == IROpcode::FUNCTION_BEGIN &&
-            inst.operand1.find('*') != string::npos)
+        if (inst.opcode == IROpcode::FUNCTION_BEGIN)
         {
-            pointerReturnFunctions.insert(inst.result);
+            parameterFunction = inst.result;
+            functionParameterTypes[parameterFunction];
+
+            if (inst.operand1.find('*') != string::npos)
+            {
+                pointerReturnFunctions.insert(inst.result);
+            }
+        }
+        else if (inst.opcode == IROpcode::PARAM)
+        {
+            if (!parameterFunction.empty())
+            {
+                functionParameterTypes[parameterFunction]
+                    .push_back(inst.operand1);
+            }
+        }
+        else if (inst.opcode == IROpcode::FUNCTION_END)
+        {
+            parameterFunction.clear();
         }
     }
 
@@ -1694,6 +2150,7 @@ bool CodeGenerator::generate(
 
         int argumentIndex = 0;
         std::vector<std::string> pendingArguments;
+        std::vector<std::string> pendingArgumentTypes;
 
         for (const auto& inst : mainIR)
         {
@@ -1705,6 +2162,23 @@ bool CodeGenerator::generate(
 
                 case IROpcode::ASSIGN:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatOperand(
+                            out,
+                            inst.operand1,
+                            inst.valueType,
+                            "xmm0");
+
+                        emitFloatStore(
+                            out,
+                            inst.result,
+                            inst.valueType,
+                            "xmm0");
+
+                        break;
+                    }
+
                     if (isGlobalName(inst.result))
                     {
                         emitGlobalStore(out, inst.result, inst.operand1);
@@ -1757,6 +2231,12 @@ bool CodeGenerator::generate(
 
                 case IROpcode::ADD:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatBinary(out, inst, "addsd", "addss");
+                        break;
+                    }
+
                     emitOperand(
                         out,
                         inst.operand1,
@@ -1789,6 +2269,12 @@ bool CodeGenerator::generate(
 
                 case IROpcode::SUB:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatBinary(out, inst, "subsd", "subss");
+                        break;
+                    }
+
                     emitOperand(
                         out,
                         inst.operand1,
@@ -1821,6 +2307,12 @@ bool CodeGenerator::generate(
 
                 case IROpcode::MUL:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatBinary(out, inst, "mulsd", "mulss");
+                        break;
+                    }
+
                     emitOperand(
                         out,
                         inst.operand1,
@@ -1853,6 +2345,12 @@ bool CodeGenerator::generate(
 
                 case IROpcode::DIV:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatBinary(out, inst, "divsd", "divss");
+                        break;
+                    }
+
                     emitOperand(
                         out,
                         inst.operand1,
@@ -2080,6 +2578,28 @@ bool CodeGenerator::generate(
 
                 case IROpcode::NEG:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatOperand(
+                            out,
+                            inst.operand1,
+                            inst.valueType,
+                            "xmm1");
+
+                        out << "    pxor xmm0, xmm0\n";
+                        out << "    subs"
+                            << (isDoubleType(inst.valueType) ? "d" : "s")
+                            << " xmm0, xmm1\n";
+
+                        emitFloatStore(
+                            out,
+                            inst.result,
+                            inst.valueType,
+                            "xmm0");
+
+                        break;
+                    }
+
                     emitOperand(
                         out,
                         inst.operand1,
@@ -2111,6 +2631,49 @@ bool CodeGenerator::generate(
                 case IROpcode::CMP_GT:
                 case IROpcode::CMP_GE:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatOperand(
+                            out,
+                            inst.operand1,
+                            inst.valueType,
+                            "xmm0");
+
+                        emitFloatOperand(
+                            out,
+                            inst.operand2,
+                            inst.valueType,
+                            "xmm1");
+
+                        out << "    ucomis"
+                            << (isDoubleType(inst.valueType) ? "d" : "s")
+                            << " xmm0, xmm1\n";
+
+                        const char* condition = "e";
+
+                        switch (inst.opcode)
+                        {
+                            case IROpcode::CMP_EQ: condition = "e"; break;
+                            case IROpcode::CMP_NE: condition = "ne"; break;
+                            case IROpcode::CMP_LT: condition = "b"; break;
+                            case IROpcode::CMP_LE: condition = "be"; break;
+                            case IROpcode::CMP_GT: condition = "a"; break;
+                            case IROpcode::CMP_GE: condition = "ae"; break;
+                            default: break;
+                        }
+
+                        out << "    set" << condition << " al\n";
+                        out << "    movzx eax, al\n";
+
+                        int offset = getOffset(inst.result);
+
+                        out << "    mov DWORD PTR [rbp"
+                            << offset
+                            << "], eax\n";
+
+                        break;
+                    }
+
                     emitOperand(
                         out,
                         inst.operand1,
@@ -2328,6 +2891,23 @@ case IROpcode::LABEL:
 
                 case IROpcode::JUMP_IF_FALSE:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatOperand(
+                            out,
+                            inst.operand1,
+                            inst.valueType,
+                            "xmm0");
+
+                        out << "    pxor xmm1, xmm1\n";
+                        out << "    ucomis"
+                            << (isDoubleType(inst.valueType) ? "d" : "s")
+                            << " xmm0, xmm1\n";
+                        out << "    je " << inst.label << "\n";
+
+                        break;
+                    }
+
                     emitOperand(
                         out,
                         inst.operand1,
@@ -2351,6 +2931,23 @@ case IROpcode::LABEL:
 
                 case IROpcode::JUMP_IF_TRUE:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatOperand(
+                            out,
+                            inst.operand1,
+                            inst.valueType,
+                            "xmm0");
+
+                        out << "    pxor xmm1, xmm1\n";
+                        out << "    ucomis"
+                            << (isDoubleType(inst.valueType) ? "d" : "s")
+                            << " xmm0, xmm1\n";
+                        out << "    jne " << inst.label << "\n";
+
+                        break;
+                    }
+
                     emitOperand(
                         out,
                         inst.operand1,
@@ -2384,7 +2981,8 @@ case IROpcode::LABEL:
                         inst.opcode,
                         inst.operand1,
                         inst.operand2,
-                        inst.label
+                        inst.label,
+                        inst.valueType
                     );
 
                     break;
@@ -2397,6 +2995,22 @@ case IROpcode::LABEL:
 
                 case IROpcode::RETURN:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatOperand(
+                            out,
+                            inst.operand1,
+                            inst.valueType,
+                            "xmm0");
+
+                        out
+                            << "    jmp "
+                            << currentFunctionExit
+                            << "\n";
+
+                        break;
+                    }
+
                     if (!inst.operand1.empty())
                     {
                         if (pointerVars.count(inst.operand1))
@@ -2455,6 +3069,8 @@ case IROpcode::LABEL:
                     // later argument would otherwise clobber registers
                     // that were already set up.
                     pendingArguments.push_back(inst.operand1);
+                    pendingArgumentTypes.push_back(
+                        inst.valueType.empty() ? "int" : inst.valueType);
 
                     ++argumentIndex;
                     break;
@@ -2501,40 +3117,98 @@ case IROpcode::LABEL:
                     size_t argStart =
                         pendingArguments.size() - static_cast<size_t>(argCount);
 
+                    int intArgIndex = 0;
+                    int floatArgIndex = 0;
+
+                    std::vector<std::string> declaredParameters;
+
+                    auto parameterIt =
+                        functionParameterTypes.find(inst.label);
+
+                    if (parameterIt != functionParameterTypes.end())
+                    {
+                        declaredParameters = parameterIt->second;
+                    }
+
                     for (size_t i = argStart; i < pendingArguments.size(); ++i)
                     {
-                        emitCallArgument(
-                            out,
-                            pendingArguments[i],
-                            static_cast<int>(i - argStart)
-                        );
+                        std::string argumentType =
+                            i < pendingArgumentTypes.size()
+                                ? pendingArgumentTypes[i]
+                                : std::string("int");
+
+                        size_t position = i - argStart;
+
+                        std::string declaredType =
+                            position < declaredParameters.size()
+                                ? declaredParameters[position]
+                                : std::string();
+
+                        if (isFloatingType(argumentType))
+                        {
+                            bool promoteToDouble =
+                                !isDoubleType(argumentType) &&
+                                (declaredType.empty() ||
+                                 isDoubleType(declaredType));
+
+                            bool narrowToFloat =
+                                isDoubleType(argumentType) &&
+                                isFloatingType(declaredType) &&
+                                !isDoubleType(declaredType);
+
+                            emitCallArgument(
+                                out,
+                                pendingArguments[i],
+                                argumentType,
+                                floatArgIndex++,
+                                promoteToDouble,
+                                narrowToFloat);
+                        }
+                        else
+                        {
+                            emitCallArgument(
+                                out,
+                                pendingArguments[i],
+                                argumentType,
+                                intArgIndex++);
+                        }
                     }
 
                     pendingArguments.resize(argStart);
+                    pendingArgumentTypes.resize(argStart);
 
                     // System V ABI: AL holds the number of vector
-                    // registers used for variadic calls.  This
-                    // compiler only passes integer/pointer arguments,
-                    // so zero is always correct.
-                    out << "    xor eax, eax\n";
+                    // registers used for variadic calls.
+                    out << "    mov eax, " << floatArgIndex << "\n";
 
                     out << "    call "
                         << inst.label
                         << "\n";
 
-                    // Return value is in RAX/EAX.
-                    int offset = getOffset(inst.result);
-                    if (pointerVars.count(inst.result))
+                    // Return value is in XMM0 or RAX/EAX.
+                    if (isFloatingType(inst.valueType))
                     {
-                        out << "    mov QWORD PTR [rbp"
-                            << offset
-                            << "], rax\n";
+                        emitFloatStore(
+                            out,
+                            inst.result,
+                            inst.valueType,
+                            "xmm0");
                     }
                     else
                     {
-                        out << "    mov DWORD PTR [rbp"
-                            << offset
-                            << "], eax\n";
+                        int offset = getOffset(inst.result);
+                        if (pointerVars.count(inst.result))
+                        {
+                            out << "    mov QWORD PTR [rbp"
+                                << offset
+                                << "], rax\n";
+                        }
+                        else
+                        {
+                            out << "    mov DWORD PTR [rbp"
+                                << offset
+                                << "], eax\n";
+                        }
                     }
 
                     // Ready for the next call.
@@ -2576,16 +3250,67 @@ case IROpcode::LABEL:
                     size_t argStart =
                         pendingArguments.size() - static_cast<size_t>(argCount);
 
+                    int intArgIndex = 0;
+                    int floatArgIndex = 0;
+
+                    std::vector<std::string> declaredParameters;
+
+                    auto parameterIt =
+                        functionParameterTypes.find(inst.label);
+
+                    if (parameterIt != functionParameterTypes.end())
+                    {
+                        declaredParameters = parameterIt->second;
+                    }
+
                     for (size_t i = argStart; i < pendingArguments.size(); ++i)
                     {
-                        emitCallArgument(
-                            out,
-                            pendingArguments[i],
-                            static_cast<int>(i - argStart)
-                        );
+                        std::string argumentType =
+                            i < pendingArgumentTypes.size()
+                                ? pendingArgumentTypes[i]
+                                : std::string("int");
+
+                        size_t position = i - argStart;
+
+                        std::string declaredType =
+                            position < declaredParameters.size()
+                                ? declaredParameters[position]
+                                : std::string();
+
+                        if (isFloatingType(argumentType))
+                        {
+                            bool promoteToDouble =
+                                !isDoubleType(argumentType) &&
+                                (declaredType.empty() ||
+                                 isDoubleType(declaredType));
+
+                            bool narrowToFloat =
+                                isDoubleType(argumentType) &&
+                                isFloatingType(declaredType) &&
+                                !isDoubleType(declaredType);
+
+                            emitCallArgument(
+                                out,
+                                pendingArguments[i],
+                                argumentType,
+                                floatArgIndex++,
+                                promoteToDouble,
+                                narrowToFloat);
+                        }
+                        else
+                        {
+                            emitCallArgument(
+                                out,
+                                pendingArguments[i],
+                                argumentType,
+                                intArgIndex++);
+                        }
                     }
 
                     pendingArguments.resize(argStart);
+                    pendingArgumentTypes.resize(argStart);
+
+                    out << "    mov eax, " << floatArgIndex << "\n";
 
                     if (isNumber(inst.operand2))
                     {
@@ -2605,18 +3330,29 @@ case IROpcode::LABEL:
 
                     out << "    call rax\n";
 
-                    int offset = getOffset(inst.result);
-                    if (pointerVars.count(inst.result))
+                    if (isFloatingType(inst.valueType))
                     {
-                        out << "    mov QWORD PTR [rbp"
-                            << offset
-                            << "], rax\n";
+                        emitFloatStore(
+                            out,
+                            inst.result,
+                            inst.valueType,
+                            "xmm0");
                     }
                     else
                     {
-                        out << "    mov DWORD PTR [rbp"
-                            << offset
-                            << "], eax\n";
+                        int offset = getOffset(inst.result);
+                        if (pointerVars.count(inst.result))
+                        {
+                            out << "    mov QWORD PTR [rbp"
+                                << offset
+                                << "], rax\n";
+                        }
+                        else
+                        {
+                            out << "    mov DWORD PTR [rbp"
+                                << offset
+                                << "], eax\n";
+                        }
                     }
 
                     argumentIndex = 0;
@@ -2727,8 +3463,10 @@ case IROpcode::LABEL:
         // --------------------------------------------------------
 
         parameterIndex = 0;
+        parameterFloatIndex = 0;
         int argumentIndex = 0;
         std::vector<std::string> pendingArguments;
+        std::vector<std::string> pendingArgumentTypes;
 
         for (const auto& inst : functionIR)
         {
@@ -2753,13 +3491,25 @@ case IROpcode::LABEL:
 
                 case IROpcode::PARAM:
                 {
-                    emitParameterMove(
-                        out,
-                        inst.result,
-                        parameterIndex
-                    );
+                    if (isFloatingType(inst.operand1))
+                    {
+                        emitFloatParameterMove(
+                            out,
+                            inst.result,
+                            parameterFloatIndex,
+                            inst.operand1);
 
-                    parameterIndex++;
+                        parameterFloatIndex++;
+                    }
+                    else
+                    {
+                        emitParameterMove(
+                            out,
+                            inst.result,
+                            parameterIndex);
+
+                        parameterIndex++;
+                    }
 
                     break;
                 }
@@ -2771,6 +3521,23 @@ case IROpcode::LABEL:
 
                 case IROpcode::ASSIGN:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatOperand(
+                            out,
+                            inst.operand1,
+                            inst.valueType,
+                            "xmm0");
+
+                        emitFloatStore(
+                            out,
+                            inst.result,
+                            inst.valueType,
+                            "xmm0");
+
+                        break;
+                    }
+
                     if (isGlobalName(inst.result))
                     {
                         emitGlobalStore(out, inst.result, inst.operand1);
@@ -2823,6 +3590,12 @@ case IROpcode::LABEL:
 
                 case IROpcode::ADD:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatBinary(out, inst, "addsd", "addss");
+                        break;
+                    }
+
                     emitOperand(
                         out,
                         inst.operand1,
@@ -2855,6 +3628,12 @@ case IROpcode::LABEL:
 
                 case IROpcode::SUB:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatBinary(out, inst, "subsd", "subss");
+                        break;
+                    }
+
                     emitOperand(
                         out,
                         inst.operand1,
@@ -2887,6 +3666,12 @@ case IROpcode::LABEL:
 
                 case IROpcode::MUL:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatBinary(out, inst, "mulsd", "mulss");
+                        break;
+                    }
+
                     emitOperand(
                         out,
                         inst.operand1,
@@ -2919,6 +3704,12 @@ case IROpcode::LABEL:
 
                 case IROpcode::DIV:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatBinary(out, inst, "divsd", "divss");
+                        break;
+                    }
+
                     emitOperand(
                         out,
                         inst.operand1,
@@ -3145,6 +3936,28 @@ case IROpcode::LABEL:
 
                 case IROpcode::NEG:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatOperand(
+                            out,
+                            inst.operand1,
+                            inst.valueType,
+                            "xmm1");
+
+                        out << "    pxor xmm0, xmm0\n";
+                        out << "    subs"
+                            << (isDoubleType(inst.valueType) ? "d" : "s")
+                            << " xmm0, xmm1\n";
+
+                        emitFloatStore(
+                            out,
+                            inst.result,
+                            inst.valueType,
+                            "xmm0");
+
+                        break;
+                    }
+
                     emitOperand(
                         out,
                         inst.operand1,
@@ -3176,6 +3989,49 @@ case IROpcode::LABEL:
                 case IROpcode::CMP_GT:
                 case IROpcode::CMP_GE:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatOperand(
+                            out,
+                            inst.operand1,
+                            inst.valueType,
+                            "xmm0");
+
+                        emitFloatOperand(
+                            out,
+                            inst.operand2,
+                            inst.valueType,
+                            "xmm1");
+
+                        out << "    ucomis"
+                            << (isDoubleType(inst.valueType) ? "d" : "s")
+                            << " xmm0, xmm1\n";
+
+                        const char* condition = "e";
+
+                        switch (inst.opcode)
+                        {
+                            case IROpcode::CMP_EQ: condition = "e"; break;
+                            case IROpcode::CMP_NE: condition = "ne"; break;
+                            case IROpcode::CMP_LT: condition = "b"; break;
+                            case IROpcode::CMP_LE: condition = "be"; break;
+                            case IROpcode::CMP_GT: condition = "a"; break;
+                            case IROpcode::CMP_GE: condition = "ae"; break;
+                            default: break;
+                        }
+
+                        out << "    set" << condition << " al\n";
+                        out << "    movzx eax, al\n";
+
+                        int offset = getOffset(inst.result);
+
+                        out << "    mov DWORD PTR [rbp"
+                            << offset
+                            << "], eax\n";
+
+                        break;
+                    }
+
                     emitOperand(
                         out,
                         inst.operand1,
@@ -3376,6 +4232,23 @@ case IROpcode::LABEL:
 
                 case IROpcode::JUMP_IF_FALSE:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatOperand(
+                            out,
+                            inst.operand1,
+                            inst.valueType,
+                            "xmm0");
+
+                        out << "    pxor xmm1, xmm1\n";
+                        out << "    ucomis"
+                            << (isDoubleType(inst.valueType) ? "d" : "s")
+                            << " xmm0, xmm1\n";
+                        out << "    je " << inst.label << "\n";
+
+                        break;
+                    }
+
                     emitOperand(
                         out,
                         inst.operand1,
@@ -3399,6 +4272,23 @@ case IROpcode::LABEL:
 
                 case IROpcode::JUMP_IF_TRUE:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatOperand(
+                            out,
+                            inst.operand1,
+                            inst.valueType,
+                            "xmm0");
+
+                        out << "    pxor xmm1, xmm1\n";
+                        out << "    ucomis"
+                            << (isDoubleType(inst.valueType) ? "d" : "s")
+                            << " xmm0, xmm1\n";
+                        out << "    jne " << inst.label << "\n";
+
+                        break;
+                    }
+
                     emitOperand(
                         out,
                         inst.operand1,
@@ -3432,7 +4322,8 @@ case IROpcode::LABEL:
                         inst.opcode,
                         inst.operand1,
                         inst.operand2,
-                        inst.label
+                        inst.label,
+                        inst.valueType
                     );
 
                     break;
@@ -3445,6 +4336,22 @@ case IROpcode::LABEL:
 
                 case IROpcode::RETURN:
                 {
+                    if (isFloatingType(inst.valueType))
+                    {
+                        emitFloatOperand(
+                            out,
+                            inst.operand1,
+                            inst.valueType,
+                            "xmm0");
+
+                        out
+                            << "    jmp "
+                            << currentFunctionExit
+                            << "\n";
+
+                        break;
+                    }
+
                     if (!inst.operand1.empty())
                     {
                         if (pointerVars.count(inst.operand1))
@@ -3503,6 +4410,8 @@ case IROpcode::LABEL:
                     // later argument would otherwise clobber registers
                     // that were already set up.
                     pendingArguments.push_back(inst.operand1);
+                    pendingArgumentTypes.push_back(
+                        inst.valueType.empty() ? "int" : inst.valueType);
 
                     ++argumentIndex;
                     break;
@@ -3549,40 +4458,98 @@ case IROpcode::LABEL:
                     size_t argStart =
                         pendingArguments.size() - static_cast<size_t>(argCount);
 
+                    int intArgIndex = 0;
+                    int floatArgIndex = 0;
+
+                    std::vector<std::string> declaredParameters;
+
+                    auto parameterIt =
+                        functionParameterTypes.find(inst.label);
+
+                    if (parameterIt != functionParameterTypes.end())
+                    {
+                        declaredParameters = parameterIt->second;
+                    }
+
                     for (size_t i = argStart; i < pendingArguments.size(); ++i)
                     {
-                        emitCallArgument(
-                            out,
-                            pendingArguments[i],
-                            static_cast<int>(i - argStart)
-                        );
+                        std::string argumentType =
+                            i < pendingArgumentTypes.size()
+                                ? pendingArgumentTypes[i]
+                                : std::string("int");
+
+                        size_t position = i - argStart;
+
+                        std::string declaredType =
+                            position < declaredParameters.size()
+                                ? declaredParameters[position]
+                                : std::string();
+
+                        if (isFloatingType(argumentType))
+                        {
+                            bool promoteToDouble =
+                                !isDoubleType(argumentType) &&
+                                (declaredType.empty() ||
+                                 isDoubleType(declaredType));
+
+                            bool narrowToFloat =
+                                isDoubleType(argumentType) &&
+                                isFloatingType(declaredType) &&
+                                !isDoubleType(declaredType);
+
+                            emitCallArgument(
+                                out,
+                                pendingArguments[i],
+                                argumentType,
+                                floatArgIndex++,
+                                promoteToDouble,
+                                narrowToFloat);
+                        }
+                        else
+                        {
+                            emitCallArgument(
+                                out,
+                                pendingArguments[i],
+                                argumentType,
+                                intArgIndex++);
+                        }
                     }
 
                     pendingArguments.resize(argStart);
+                    pendingArgumentTypes.resize(argStart);
 
                     // System V ABI: AL holds the number of vector
-                    // registers used for variadic calls.  This
-                    // compiler only passes integer/pointer arguments,
-                    // so zero is always correct.
-                    out << "    xor eax, eax\n";
+                    // registers used for variadic calls.
+                    out << "    mov eax, " << floatArgIndex << "\n";
 
                     out << "    call "
                         << inst.label
                         << "\n";
 
-                    // Return value is in RAX/EAX.
-                    int offset = getOffset(inst.result);
-                    if (pointerVars.count(inst.result))
+                    // Return value is in XMM0 or RAX/EAX.
+                    if (isFloatingType(inst.valueType))
                     {
-                        out << "    mov QWORD PTR [rbp"
-                            << offset
-                            << "], rax\n";
+                        emitFloatStore(
+                            out,
+                            inst.result,
+                            inst.valueType,
+                            "xmm0");
                     }
                     else
                     {
-                        out << "    mov DWORD PTR [rbp"
-                            << offset
-                            << "], eax\n";
+                        int offset = getOffset(inst.result);
+                        if (pointerVars.count(inst.result))
+                        {
+                            out << "    mov QWORD PTR [rbp"
+                                << offset
+                                << "], rax\n";
+                        }
+                        else
+                        {
+                            out << "    mov DWORD PTR [rbp"
+                                << offset
+                                << "], eax\n";
+                        }
                     }
 
                     // Ready for the next call.
@@ -3624,16 +4591,67 @@ case IROpcode::LABEL:
                     size_t argStart =
                         pendingArguments.size() - static_cast<size_t>(argCount);
 
+                    int intArgIndex = 0;
+                    int floatArgIndex = 0;
+
+                    std::vector<std::string> declaredParameters;
+
+                    auto parameterIt =
+                        functionParameterTypes.find(inst.label);
+
+                    if (parameterIt != functionParameterTypes.end())
+                    {
+                        declaredParameters = parameterIt->second;
+                    }
+
                     for (size_t i = argStart; i < pendingArguments.size(); ++i)
                     {
-                        emitCallArgument(
-                            out,
-                            pendingArguments[i],
-                            static_cast<int>(i - argStart)
-                        );
+                        std::string argumentType =
+                            i < pendingArgumentTypes.size()
+                                ? pendingArgumentTypes[i]
+                                : std::string("int");
+
+                        size_t position = i - argStart;
+
+                        std::string declaredType =
+                            position < declaredParameters.size()
+                                ? declaredParameters[position]
+                                : std::string();
+
+                        if (isFloatingType(argumentType))
+                        {
+                            bool promoteToDouble =
+                                !isDoubleType(argumentType) &&
+                                (declaredType.empty() ||
+                                 isDoubleType(declaredType));
+
+                            bool narrowToFloat =
+                                isDoubleType(argumentType) &&
+                                isFloatingType(declaredType) &&
+                                !isDoubleType(declaredType);
+
+                            emitCallArgument(
+                                out,
+                                pendingArguments[i],
+                                argumentType,
+                                floatArgIndex++,
+                                promoteToDouble,
+                                narrowToFloat);
+                        }
+                        else
+                        {
+                            emitCallArgument(
+                                out,
+                                pendingArguments[i],
+                                argumentType,
+                                intArgIndex++);
+                        }
                     }
 
                     pendingArguments.resize(argStart);
+                    pendingArgumentTypes.resize(argStart);
+
+                    out << "    mov eax, " << floatArgIndex << "\n";
 
                     if (isNumber(inst.operand2))
                     {
@@ -3653,18 +4671,29 @@ case IROpcode::LABEL:
 
                     out << "    call rax\n";
 
-                    int offset = getOffset(inst.result);
-                    if (pointerVars.count(inst.result))
+                    if (isFloatingType(inst.valueType))
                     {
-                        out << "    mov QWORD PTR [rbp"
-                            << offset
-                            << "], rax\n";
+                        emitFloatStore(
+                            out,
+                            inst.result,
+                            inst.valueType,
+                            "xmm0");
                     }
                     else
                     {
-                        out << "    mov DWORD PTR [rbp"
-                            << offset
-                            << "], eax\n";
+                        int offset = getOffset(inst.result);
+                        if (pointerVars.count(inst.result))
+                        {
+                            out << "    mov QWORD PTR [rbp"
+                                << offset
+                                << "], rax\n";
+                        }
+                        else
+                        {
+                            out << "    mov DWORD PTR [rbp"
+                                << offset
+                                << "], eax\n";
+                        }
                     }
 
                     argumentIndex = 0;

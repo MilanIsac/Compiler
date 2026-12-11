@@ -111,7 +111,17 @@ ASTNode* Parser::primary()
     if (t.type == TokenType::STRING)
     {
         advance();
-        return new ASTNode(NodeType::STRING_LITERAL, t.value);
+
+        std::string value = t.value;
+
+        // Adjacent string literals are concatenated:
+        //     "hello, " "world"
+        while (peek().type == TokenType::STRING)
+        {
+            value += advance().value;
+        }
+
+        return new ASTNode(NodeType::STRING_LITERAL, value);
     }
 
     // ============================================================

@@ -356,6 +356,15 @@ Token Lexer::number()
         }
     }
 
+    // Floating-point suffix (1.5f).  The suffix affects the type
+    // in standard C; here the literal is stored as a double and
+    // narrowed by the surrounding context.
+    while (!isAtEnd() &&
+           (peek() == 'f' || peek() == 'F'))
+    {
+        advance();
+    }
+
     return {TokenType::NUMBER, value, startLine};
 }
 
@@ -431,6 +440,13 @@ Token Lexer::nextToken()
 
     // Number
     if (isdigit(static_cast<unsigned char>(ch)))
+    {
+        return number();
+    }
+
+    // A leading decimal point starts a floating literal: .5
+    if (ch == '.' &&
+        isdigit(static_cast<unsigned char>(peekNext())))
     {
         return number();
     }

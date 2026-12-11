@@ -3,6 +3,8 @@
 #include <iostream>
 #include <algorithm>
 #include <functional>
+#include <cctype>
+#include <cstring>
 
 // ============================================================
 // Flatten an initializer list into its scalar leaves.
@@ -797,6 +799,90 @@ void SemanticAnalyzer::annotateArrayInitializer(
 }
 
 // ============================================================
+// Evaluate a floating-point constant expression.
+// ============================================================
+
+static bool evaluateConstantDouble(ASTNode* node, double& value)
+{
+    if (!node)
+        return false;
+
+    if (node->type == NodeType::NUMBER)
+    {
+        try
+        {
+            size_t used = 0;
+            value = std::stod(node->value, &used);
+
+            // Reject trailing characters that are not part of the
+            // numeric literal (e.g. an identifier).
+            while (used < node->value.size() &&
+                   std::isspace(static_cast<unsigned char>(
+                       node->value[used])))
+            {
+                ++used;
+            }
+
+            return used == node->value.size();
+        }
+        catch (...)
+        {
+            return false;
+        }
+    }
+
+    if (node->type == NodeType::CAST)
+    {
+        return evaluateConstantDouble(node->left, value);
+    }
+
+    if (node->type == NodeType::BOOL_LITERAL)
+    {
+        value = node->value == "true" ? 1.0 : 0.0;
+        return true;
+    }
+
+    if (node->type == NodeType::LOGICAL_NOT)
+    {
+        double operand = 0.0;
+
+        if (!evaluateConstantDouble(node->left, operand))
+            return false;
+
+        value = operand == 0.0 ? 1.0 : 0.0;
+        return true;
+    }
+
+    if (node->type != NodeType::BINARY_OP)
+        return false;
+
+    double left = 0.0;
+    double right = 0.0;
+
+    if (!evaluateConstantDouble(node->left, left) ||
+        !evaluateConstantDouble(node->right, right))
+    {
+        return false;
+    }
+
+    if (node->value == "+") { value = left + right; return true; }
+    if (node->value == "-") { value = left - right; return true; }
+    if (node->value == "*") { value = left * right; return true; }
+
+    if (node->value == "/")
+    {
+        if (right == 0.0)
+            return false;
+
+        value = left / right;
+        return true;
+    }
+
+    return false;
+}
+
+// ============================================================
+// ============================================================
 // Evaluate an integer constant expression.
 //
 // Used for enum values such as:
@@ -877,6 +963,50 @@ bool SemanticAnalyzer::evaluateConstantInt(
     if (node->value == "^")  { value = left ^ right; return true; }
 
     return false;
+}
+
+// ============================================================
+// Constant initializer bits for a scalar type.
+//
+// Floating-point globals are stored as their IEEE-754 bit pattern,
+// which codegen emits with .long/.quad exactly like an integer.
+// ============================================================
+
+bool SemanticAnalyzer::evaluateConstantBits(
+    ASTNode* node,
+    const std::string& typeStr,
+    long long& value)
+{
+    bool isFloat = typeStr.find("float") != std::string::npos &&
+                   typeStr.find('*') == std::string::npos;
+    bool isDouble = typeStr.find("double") != std::string::npos &&
+                    typeStr.find('*') == std::string::npos;
+
+    if (isFloat || isDouble)
+    {
+        double number = 0.0;
+
+        if (!evaluateConstantDouble(node, number))
+            return false;
+
+        if (isFloat)
+        {
+            float f = static_cast<float>(number);
+            uint32_t bits = 0;
+            std::memcpy(&bits, &f, sizeof(bits));
+            value = static_cast<long long>(bits);
+        }
+        else
+        {
+            uint64_t bits = 0;
+            std::memcpy(&bits, &number, sizeof(bits));
+            value = static_cast<long long>(bits);
+        }
+
+        return true;
+    }
+
+    return evaluateConstantInt(node, value);
 }
 
 void SemanticAnalyzer::registerEnumDefinition(ASTNode* node)
@@ -1569,7 +1699,10 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
                 {
                     long long value = 0;
 
-                    if (evaluateConstantInt(node->right, value))
+                    if (evaluateConstantBits(
+                            node->right,
+                            declaredTypeStr,
+                            value))
                     {
                         node->hasConstValue = true;
                         node->constValue = value;
@@ -1587,8 +1720,12 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
                     for (ASTNode* leaf : leaves)
                     {
                         long long value = 0;
+                        std::string leafType =
+                            leaf->memberType.empty()
+                                ? declaredTypeStr
+                                : leaf->memberType;
 
-                        if (!evaluateConstantInt(leaf, value))
+                        if (!evaluateConstantBits(leaf, leafType, value))
                         {
                             allConstant = false;
                             break;
@@ -1596,10 +1733,7 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
 
                         node->constValues.push_back(value);
                         node->constOffsets.push_back(leaf->memberOffset);
-                        node->constWidths.push_back(
-                            typeSize(leaf->memberType.empty()
-                                         ? declaredTypeStr
-                                         : leaf->memberType));
+                        node->constWidths.push_back(typeSize(leafType));
                     }
 
                     node->hasConstValues = allConstant;
@@ -1657,10 +1791,24 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
 
             // Infer the outermost dimension from the initializer:
             //     int a[] = {1, 2, 3};
+            //     char s[] = "text";
             if (dims[0] <= 0 && node->third &&
                 node->third->type == NodeType::INIT_LIST)
             {
-                dims[0] = static_cast<int>(node->third->children.size());
+                if (node->third->children.size() == 1 &&
+                    node->third->children[0] &&
+                    node->third->children[0]->type ==
+                        NodeType::STRING_LITERAL)
+                {
+                    dims[0] = static_cast<int>(
+                        node->third->children[0]->value.size() + 1);
+                }
+                else
+                {
+                    dims[0] =
+                        static_cast<int>(node->third->children.size());
+                }
+
                 node->right->value = std::to_string(dims[0]);
             }
 
@@ -1740,8 +1888,12 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
                 for (ASTNode* leaf : leaves)
                 {
                     long long value = 0;
+                    std::string leafType =
+                        leaf->memberType.empty()
+                            ? elementTypeStr
+                            : leaf->memberType;
 
-                    if (!evaluateConstantInt(leaf, value))
+                    if (!evaluateConstantBits(leaf, leafType, value))
                     {
                         allConstant = false;
                         break;
@@ -1749,10 +1901,7 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
 
                     node->constValues.push_back(value);
                     node->constOffsets.push_back(leaf->memberOffset);
-                    node->constWidths.push_back(
-                        typeSize(leaf->memberType.empty()
-                                     ? elementTypeStr
-                                     : leaf->memberType));
+                    node->constWidths.push_back(typeSize(leafType));
                 }
 
                 node->hasConstValues = allConstant;
@@ -1867,6 +2016,13 @@ void SemanticAnalyzer::analyzeNode(ASTNode* node)
 
                 break;
             }
+
+            // Record the target type so that IR/code generation can
+            // convert the assigned value (float/double/int).
+            node->left->inferredType =
+                symbol.typeStr.empty()
+                    ? typeToString(variableType)
+                    : symbol.typeStr;
 
             Type actualType = evaluateNodeType(node->right);
 
@@ -2193,8 +2349,15 @@ Type SemanticAnalyzer::evaluateNodeType(ASTNode* node)
     {
         case NodeType::NUMBER:
         {
-            node->inferredType = "int";
-            return Type::INT;
+            // A numeric literal containing a decimal point or an
+            // exponent is a double-precision floating-point constant.
+            bool isFloating =
+                node->value.find('.') != std::string::npos ||
+                node->value.find('e') != std::string::npos ||
+                node->value.find('E') != std::string::npos;
+
+            node->inferredType = isFloating ? "double" : "int";
+            return isFloating ? Type::DOUBLE : Type::INT;
         }
 
         case NodeType::STRING_LITERAL:
@@ -2742,6 +2905,18 @@ Type SemanticAnalyzer::evaluateNodeType(ASTNode* node)
 
             if (isNumericType(trueType) && isNumericType(falseType))
             {
+                if (trueType == Type::DOUBLE || falseType == Type::DOUBLE)
+                {
+                    node->inferredType = "double";
+                    return Type::DOUBLE;
+                }
+
+                if (trueType == Type::FLOAT || falseType == Type::FLOAT)
+                {
+                    node->inferredType = "float";
+                    return Type::FLOAT;
+                }
+
                 node->inferredType = "int";
                 return Type::INT;
             }
@@ -2900,6 +3075,37 @@ Type SemanticAnalyzer::evaluateNodeType(ASTNode* node)
 
                     ++errorCount;
                     return Type::TYPE_ERROR;
+                }
+
+                bool arithmetic =
+                    node->value == "+" || node->value == "-" ||
+                    node->value == "*" || node->value == "/";
+
+                if (!arithmetic &&
+                    (leftType == Type::FLOAT || leftType == Type::DOUBLE ||
+                     rightType == Type::FLOAT || rightType == Type::DOUBLE))
+                {
+                    std::cerr
+                        << "Type error: operator '"
+                        << node->value
+                        << "' requires integer operands.\n";
+
+                    ++errorCount;
+                    return Type::TYPE_ERROR;
+                }
+
+                if (arithmetic &&
+                    (leftType == Type::DOUBLE || rightType == Type::DOUBLE))
+                {
+                    node->inferredType = "double";
+                    return Type::DOUBLE;
+                }
+
+                if (arithmetic &&
+                    (leftType == Type::FLOAT || rightType == Type::FLOAT))
+                {
+                    node->inferredType = "float";
+                    return Type::FLOAT;
                 }
 
                 node->inferredType = "int";

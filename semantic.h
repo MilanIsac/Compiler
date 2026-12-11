@@ -134,6 +134,10 @@ private:
     void registerStructDefinition(ASTNode* node);
     void registerEnumDefinition(ASTNode* node);
     bool evaluateConstantInt(ASTNode* node, long long& value);
+    bool evaluateConstantBits(
+        ASTNode* node,
+        const std::string& typeStr,
+        long long& value);
     void registerTypedef(ASTNode* node);
 
     std::string resolveTypeName(const std::string& typeStr) const;

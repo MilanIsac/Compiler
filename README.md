@@ -53,8 +53,8 @@ readable and split into clear stages rather than optimized for production use.
 ### Types
 
 - `int`, `char`, `bool`, `void`
-- `float` and `double` declarations are recognized, but floating-point
-  arithmetic is not fully implemented
+- `float` and `double`, with SSE arithmetic, comparisons, casts, and
+  System V AMD64 argument/return conventions
 - Pointers, including multiple levels of indirection
 - `struct`, `union`, and `enum`
 - `typedef`
@@ -68,6 +68,7 @@ readable and split into clear stages rather than optimized for production use.
 ### Expressions
 
 - Arithmetic: `+`, `-`, `*`, `/`, `%`
+- Floating-point arithmetic and comparisons on `float` and `double`
 - Comparison: `<`, `<=`, `>`, `>=`, `==`, `!=`
 - Logical: `&&`, `||`, `!`
 - Bitwise: `&`, `|`, `^`, `~`
@@ -103,6 +104,8 @@ readable and split into clear stages rather than optimized for production use.
 - Brace initializer lists for arrays and structs/unions
 - Nested initializer lists for multidimensional arrays and nested structs
 - Inferred first array dimension: `int a[] = {1, 2, 3};`
+- String-literal array initialization: `char s[] = "text";`
+- String-literal initializers for global `char*` variables
 
 ### Literals
 
@@ -113,7 +116,10 @@ readable and split into clear stages rather than optimized for production use.
 - Integer suffixes: `u`, `U`, `l`, `L`
 - Boolean literals: `true`, `false`
 - Character literals
+- Decimal floating-point literals, including exponents and the `f` suffix:
+  `3.14`, `.5`, `1e-3`, `2.5f`
 - String literals, emitted as NUL-terminated `.rodata` and passed by address
+- Adjacent string-literal concatenation: `"hello, " "world"`
 
 ### Functions
 
@@ -125,6 +131,9 @@ readable and split into clear stages rather than optimized for production use.
 - Calls through function pointers
 - Variadic declarations and calls (`...`)
 - Up to six integer/pointer arguments (System V AMD64 ABI registers)
+- Up to eight `float`/`double` arguments passed in `xmm0`–`xmm7`
+- Floating-point results returned in `xmm0`, with variadic `AL` counts
+- Default argument promotion of `float` to `double` in variadic calls
 - Symbols can be shared across separately compiled objects with `extern`
 
 ### Preprocessor
@@ -143,17 +152,17 @@ readable and split into clear stages rather than optimized for production use.
 
 The compiler intentionally implements a subset of C. Notable gaps include:
 
-- Fully featured floating-point arithmetic
-- More than six function arguments
+- More than six integer or eight floating-point function arguments
+- `%` and bitwise operators on floating-point values
 - Passing or returning `struct` / `union` values by value
 - Multiple declarators in one declaration, such as `int a, b;`
 - General pointer arithmetic such as `p + n` and `p - n`
 - Full old-value semantics for postfix `++` / `--` inside expressions
-- String-literal array initialization and string literals in global
-  initializers
+- Arrays of string pointers initialized with brace lists
 - Arrays of function pointers
 - Arrays hidden behind typedefs
 - Anonymous enums inside structs
+- `long double`
 - Complete 64-bit `long` arithmetic and full integer promotion rules
 - Register allocation (generated code is stack-based)
 - Reliable nonzero exit codes for all parser errors

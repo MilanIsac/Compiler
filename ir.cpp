@@ -93,6 +93,42 @@ static int scalarObjectSize(const std::string& type)
 }
 
 // ============================================================
+// Floating-point type helpers
+// ============================================================
+
+static bool isFloatingTypeString(const std::string& type)
+{
+    if (type.find('*') != std::string::npos)
+        return false;
+
+    return type.find("float") != std::string::npos ||
+           type.find("double") != std::string::npos;
+}
+
+static bool isDoubleTypeString(const std::string& type)
+{
+    return isFloatingTypeString(type) &&
+           type.find("double") != std::string::npos;
+}
+
+// ============================================================
+// Common arithmetic type for two numeric operands.
+// ============================================================
+
+static std::string commonArithmeticType(
+    const std::string& left,
+    const std::string& right)
+{
+    if (isDoubleTypeString(left) || isDoubleTypeString(right))
+        return "double";
+
+    if (isFloatingTypeString(left) || isFloatingTypeString(right))
+        return "float";
+
+    return "int";
+}
+
+// ============================================================
 // Serialize a constant initializer list for GLOBAL_DECL.
 // ============================================================
 
@@ -106,6 +142,39 @@ static std::string joinConstants(const std::vector<long long>& values)
             result += ",";
 
         result += std::to_string(values[i]);
+    }
+
+    return result;
+}
+
+// ============================================================
+// Serialize a string literal as a byte initializer:
+//     offset:1:code,...
+// ============================================================
+
+static std::string buildStringInitializer(
+    const std::string& value,
+    int limit)
+{
+    std::string result;
+
+    int count = static_cast<int>(value.size() + 1);
+
+    if (limit > 0 && count > limit)
+        count = limit;
+
+    for (int i = 0; i < count; ++i)
+    {
+        if (i > 0)
+            result += ",";
+
+        int code = i < static_cast<int>(value.size())
+                       ? static_cast<unsigned char>(value[i])
+                       : 0;
+
+        result += std::to_string(i);
+        result += ":1:";
+        result += std::to_string(code);
     }
 
     return result;
@@ -205,6 +274,48 @@ std::string IRGenerator::stringLabelFor(const std::string& value)
 }
 
 // ============================================================
+// Insert an explicit numeric conversion if needed.
+// ============================================================
+
+std::string IRGenerator::coerceValue(
+    const std::string& value,
+    const std::string& fromType,
+    const std::string& toType)
+{
+    if (value.empty() || fromType.empty() || toType.empty())
+        return value;
+
+    if (fromType == toType)
+        return value;
+
+    bool fromFloat = isFloatingTypeString(fromType);
+    bool toFloat = isFloatingTypeString(toType);
+
+    // Integer-to-integer conversions need no explicit IR operation.
+    if (!fromFloat && !toFloat)
+        return value;
+
+    // Pointer <-> floating conversions are not part of normal C
+    // source; leave those to the explicit cast path.
+    if (fromType.find('*') != std::string::npos ||
+        toType.find('*') != std::string::npos)
+        return value;
+
+    std::string result = newTemp();
+
+    instructions.push_back({
+        IROpcode::CAST,
+        result,
+        value,
+        toType,
+        "",
+        fromType
+    });
+
+    return result;
+}
+
+// ============================================================
 // Generate expression
 // ============================================================
 
@@ -281,10 +392,18 @@ std::string IRGenerator::generateExpression(ASTNode* node)
     // --------------------------------------------------------
     if (node->type == NodeType::CAST)
     {
-        // Numeric literal casts are folded immediately.  This also
-        // converts floating-point literals such as (int)3.7.
-        if (node->left && node->left->type == NodeType::NUMBER &&
-            node->inferredType.find('*') == std::string::npos)
+        std::string targetType =
+            node->inferredType.empty() ? node->value : node->inferredType;
+
+        bool targetFloating =
+            isFloatingTypeString(targetType);
+
+        // Numeric literal casts are folded immediately when the
+        // target is an integer type.  This also converts
+        // floating-point literals such as (int)3.7.
+        if (!targetFloating &&
+            node->left && node->left->type == NodeType::NUMBER &&
+            targetType.find('*') == std::string::npos)
         {
             try
             {
@@ -297,6 +416,11 @@ std::string IRGenerator::generateExpression(ASTNode* node)
             }
         }
 
+        std::string sourceType =
+            node->left && !node->left->inferredType.empty()
+                ? node->left->inferredType
+                : "int";
+
         std::string value = generateExpression(node->left);
         std::string result = newTemp();
 
@@ -304,8 +428,9 @@ std::string IRGenerator::generateExpression(ASTNode* node)
             IROpcode::CAST,
             result,
             value,
-            node->inferredType,
-            ""
+            targetType,
+            "",
+            sourceType
         });
 
         return result;
@@ -414,8 +539,29 @@ std::string IRGenerator::generateExpression(ASTNode* node)
 
     if (node->type == NodeType::BINARY_OP)
     {
-        std::string left = generateExpression(node->left);
-        std::string right = generateExpression(node->right);
+        std::string left =
+            generateExpression(node->left);
+
+        std::string right =
+            generateExpression(node->right);
+
+        std::string resultType =
+            node->inferredType.empty()
+                ? "int"
+                : node->inferredType;
+
+        if (isFloatingTypeString(resultType))
+        {
+            left = coerceValue(
+                left,
+                node->left ? node->left->inferredType : "int",
+                resultType);
+
+            right = coerceValue(
+                right,
+                node->right ? node->right->inferredType : "int",
+                resultType);
+        }
 
         std::string temp = newTemp();
 
@@ -449,7 +595,8 @@ std::string IRGenerator::generateExpression(ASTNode* node)
             temp,
             left,
             right,
-            ""
+            "",
+            resultType
         });
 
         return temp;
@@ -538,6 +685,9 @@ std::string IRGenerator::generateExpression(ASTNode* node)
         std::string falseLabel = newLabel();
         std::string endLabel = newLabel();
 
+        std::string resultType =
+            node->inferredType.empty() ? "int" : node->inferredType;
+
         generateCondition(node->left, trueLabel, falseLabel);
 
         instructions.push_back({
@@ -551,12 +701,18 @@ std::string IRGenerator::generateExpression(ASTNode* node)
         std::string trueValue =
             node->right ? generateExpression(node->right) : "0";
 
+        trueValue = coerceValue(
+            trueValue,
+            node->right ? node->right->inferredType : "int",
+            resultType);
+
         instructions.push_back({
             IROpcode::ASSIGN,
             result,
             trueValue,
             "",
-            ""
+            "",
+            resultType
         });
 
         instructions.push_back({
@@ -578,12 +734,18 @@ std::string IRGenerator::generateExpression(ASTNode* node)
         std::string falseValue =
             node->third ? generateExpression(node->third) : "0";
 
+        falseValue = coerceValue(
+            falseValue,
+            node->third ? node->third->inferredType : "int",
+            resultType);
+
         instructions.push_back({
             IROpcode::ASSIGN,
             result,
             falseValue,
             "",
-            ""
+            "",
+            resultType
         });
 
         instructions.push_back({
@@ -663,6 +825,14 @@ std::string IRGenerator::generateExpression(ASTNode* node)
                     ? node->left->memberType
                     : node->left->inferredType;
 
+            if (node->right)
+            {
+                value = coerceValue(
+                    value,
+                    node->right->inferredType,
+                    widthType);
+            }
+
             instructions.push_back({
                 IROpcode::STORE,
                 "",
@@ -677,12 +847,26 @@ std::string IRGenerator::generateExpression(ASTNode* node)
         std::string value =
             node->right ? generateExpression(node->right) : "0";
 
+        std::string targetType =
+            node->left->inferredType.empty()
+                ? "int"
+                : node->left->inferredType;
+
+        if (node->right)
+        {
+            value = coerceValue(
+                value,
+                node->right->inferredType,
+                targetType);
+        }
+
         instructions.push_back({
             IROpcode::ASSIGN,
             node->left->value,
             value,
             "",
-            ""
+            "",
+            targetType
         });
 
         return value;
@@ -698,16 +882,24 @@ std::string IRGenerator::generateExpression(ASTNode* node)
         {
             std::string value = generateExpression(argument);
 
+            std::string argumentType =
+                argument && !argument->inferredType.empty()
+                    ? argument->inferredType
+                    : "int";
+
             instructions.push_back({
                 IROpcode::ARG,
                 "",
                 value,
                 "",
-                ""
+                "",
+                argumentType
             });
         }
 
         std::string result = newTemp();
+        std::string resultType =
+            node->inferredType.empty() ? "int" : node->inferredType;
 
         if (node->indirectCall)
         {
@@ -727,7 +919,8 @@ std::string IRGenerator::generateExpression(ASTNode* node)
                 result,
                 std::to_string(node->children.size()),
                 callee,
-                ""
+                "",
+                resultType
             });
         }
         else
@@ -737,7 +930,8 @@ std::string IRGenerator::generateExpression(ASTNode* node)
                 result,
                 std::to_string(node->children.size()),
                 "",
-                node->value
+                node->value,
+                resultType
             });
         }
 
@@ -963,6 +1157,16 @@ void IRGenerator::generateArrayInitializer(
 
         std::string expression = generateExpression(value);
 
+        std::string targetType =
+            value->memberType.empty()
+                ? value->inferredType
+                : value->memberType;
+
+        expression = coerceValue(
+            expression,
+            value->inferredType,
+            targetType);
+
         int offset = value->memberType.empty()
                          ? index * elementSize
                          : value->memberOffset;
@@ -982,9 +1186,7 @@ void IRGenerator::generateArrayInitializer(
             "",
             address,
             expression,
-            loadWidthForType(value->memberType.empty()
-                                 ? value->inferredType
-                                 : value->memberType)
+            loadWidthForType(targetType)
         });
 
         ++index;
@@ -1015,6 +1217,16 @@ void IRGenerator::generateStructInitializer(
 
         std::string expression = generateExpression(value);
 
+        std::string targetType =
+            value->memberType.empty()
+                ? value->inferredType
+                : value->memberType;
+
+        expression = coerceValue(
+            expression,
+            value->inferredType,
+            targetType);
+
         std::string address = newTemp();
 
         instructions.push_back({
@@ -1030,9 +1242,7 @@ void IRGenerator::generateStructInitializer(
             "",
             address,
             expression,
-            loadWidthForType(value->memberType.empty()
-                                 ? value->inferredType
-                                 : value->memberType)
+            loadWidthForType(targetType)
         });
     }
 }
@@ -1072,6 +1282,24 @@ void IRGenerator::generateCondition(
         std::string right =
             generateExpression(node->right);
 
+        std::string operandType =
+            commonArithmeticType(
+                node->left ? node->left->inferredType : "int",
+                node->right ? node->right->inferredType : "int");
+
+        if (isFloatingTypeString(operandType))
+        {
+            left = coerceValue(
+                left,
+                node->left ? node->left->inferredType : "int",
+                operandType);
+
+            right = coerceValue(
+                right,
+                node->right ? node->right->inferredType : "int",
+                operandType);
+        }
+
         IROpcode opcode;
 
         if (node->value == "==")
@@ -1092,7 +1320,8 @@ void IRGenerator::generateCondition(
             "",
             left,
             right,
-            trueLabel
+            trueLabel,
+            operandType
         });
 
         instructions.push_back({
@@ -1195,7 +1424,8 @@ void IRGenerator::generateCondition(
         "",
         value,
         "",
-        falseLabel
+        falseLabel,
+        node->inferredType
     });
 
     instructions.push_back({
@@ -1253,6 +1483,8 @@ void IRGenerator::generate(ASTNode* node)
         {
             returnType = node->fourth->value;
         }
+
+        currentReturnType = returnType;
 
         // ----------------------------------------------------
         // Function begin
@@ -1396,7 +1628,20 @@ void IRGenerator::generate(ASTNode* node)
 
             std::string initializer;
 
-            if (node->hasConstValues)
+            if (node->third &&
+                node->third->type == NodeType::INIT_LIST &&
+                node->third->children.size() == 1 &&
+                node->third->children[0] &&
+                node->third->children[0]->type ==
+                    NodeType::STRING_LITERAL &&
+                (node->elementSize == 1 ||
+                 node->value.find("char") != std::string::npos))
+            {
+                initializer = buildStringInitializer(
+                    node->third->children[0]->value,
+                    size);
+            }
+            else if (node->hasConstValues)
                 initializer = joinConstantEntries(node);
 
             instructions.push_back({
@@ -1430,10 +1675,55 @@ void IRGenerator::generate(ASTNode* node)
             int elementSize =
                 node->elementSize > 0 ? node->elementSize : 4;
 
-            generateArrayInitializer(
-                node->third,
-                node->left->value,
-                elementSize);
+            bool stringInitializer =
+                node->third->children.size() == 1 &&
+                node->third->children[0] &&
+                node->third->children[0]->type ==
+                    NodeType::STRING_LITERAL &&
+                elementSize == 1;
+
+            if (stringInitializer)
+            {
+                const std::string& text =
+                    node->third->children[0]->value;
+
+                int count = static_cast<int>(text.size() + 1);
+
+                if (count > total)
+                    count = total;
+
+                for (int i = 0; i < count; ++i)
+                {
+                    int code = i < static_cast<int>(text.size())
+                                   ? static_cast<unsigned char>(text[i])
+                                   : 0;
+
+                    std::string address = newTemp();
+
+                    instructions.push_back({
+                        IROpcode::ADDRESS,
+                        address,
+                        node->left->value,
+                        std::to_string(i),
+                        ""
+                    });
+
+                    instructions.push_back({
+                        IROpcode::STORE,
+                        "",
+                        address,
+                        std::to_string(code),
+                        "1"
+                    });
+                }
+            }
+            else
+            {
+                generateArrayInitializer(
+                    node->third,
+                    node->left->value,
+                    elementSize);
+            }
         }
 
         return;
@@ -1477,7 +1767,13 @@ void IRGenerator::generate(ASTNode* node)
 
             std::string initializer;
 
-            if (node->hasConstValues)
+            if (node->right &&
+                node->right->type == NodeType::STRING_LITERAL &&
+                typeStr.find('*') != std::string::npos)
+            {
+                initializer = stringLabelFor(node->right->value);
+            }
+            else if (node->hasConstValues)
                 initializer = joinConstantEntries(node);
             else if (node->hasConstValue)
                 initializer = std::to_string(node->constValue);
@@ -1556,12 +1852,18 @@ void IRGenerator::generate(ASTNode* node)
         std::string value =
             generateExpression(node->right);
 
+        value = coerceValue(
+            value,
+            node->right->inferredType,
+            typeStr);
+
         instructions.push_back({
             IROpcode::ASSIGN,
             name,
             value,
             "",
-            ""
+            "",
+            typeStr
         });
 
         return;
@@ -1626,6 +1928,14 @@ void IRGenerator::generate(ASTNode* node)
                     ? node->left->memberType
                     : node->left->inferredType;
 
+            if (node->right)
+            {
+                value = coerceValue(
+                    value,
+                    node->right->inferredType,
+                    widthType);
+            }
+
             instructions.push_back({
                 IROpcode::STORE,
                 "",
@@ -1640,12 +1950,26 @@ void IRGenerator::generate(ASTNode* node)
         std::string value =
             node->right ? generateExpression(node->right) : "0";
 
+        std::string targetType =
+            node->left->inferredType.empty()
+                ? "int"
+                : node->left->inferredType;
+
+        if (node->right)
+        {
+            value = coerceValue(
+                value,
+                node->right->inferredType,
+                targetType);
+        }
+
         instructions.push_back({
             IROpcode::ASSIGN,
             node->left->value,
             value,
             "",
-            ""
+            "",
+            targetType
         });
 
         return;
@@ -1662,12 +1986,21 @@ void IRGenerator::generate(ASTNode* node)
                 ? generateExpression(node->left)
                 : "0";
 
+        if (node->left && !currentReturnType.empty())
+        {
+            value = coerceValue(
+                value,
+                node->left->inferredType,
+                currentReturnType);
+        }
+
         instructions.push_back({
             IROpcode::RETURN,
             "",
             value,
             "",
-            ""
+            "",
+            currentReturnType
         });
 
         return;

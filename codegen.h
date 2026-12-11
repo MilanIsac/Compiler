@@ -23,6 +23,11 @@ private:
 
     // Functions whose return type is a pointer.
     std::unordered_set<std::string> pointerReturnFunctions;
+
+    // Declared parameter types for every defined function.
+    std::unordered_map<std::string, std::vector<std::string>>
+        functionParameterTypes;
+
     bool usesPrint = false;
 
     // File-scope (static storage) variables.
@@ -80,8 +85,33 @@ private:
 
     // Number of parameters encountered in the current function.
     int parameterIndex;
+    int parameterFloatIndex;
 
     bool isNumber(const std::string& value) const;
+    bool isFloatLiteral(const std::string& value) const;
+    bool isFloatingType(const std::string& type) const;
+    bool isDoubleType(const std::string& type) const;
+
+    void emitFloatOperand(
+        std::ostream& out,
+        const std::string& operand,
+        const std::string& type,
+        const std::string& xmmRegister
+    );
+
+    void emitFloatStore(
+        std::ostream& out,
+        const std::string& name,
+        const std::string& type,
+        const std::string& xmmRegister
+    );
+
+    void emitFloatBinary(
+        std::ostream& out,
+        const IRInstruction& inst,
+        const std::string& doubleOp,
+        const std::string& floatOp
+    );
 
     void collectOperands(
         const std::vector<IRInstruction>& instructions
@@ -143,13 +173,17 @@ private:
         IROpcode opcode,
         const std::string& operand1,
         const std::string& operand2,
-        const std::string& label
+        const std::string& label,
+        const std::string& type
     );
 
     void emitCallArgument(
         std::ostream& out,
         const std::string& operand,
-        int index
+        const std::string& type,
+        int index,
+        bool promoteToDouble = false,
+        bool narrowToFloat = false
     );
 
     void resetFunctionState();
@@ -173,6 +207,13 @@ private:
         std::ostream& out,
         const std::string& parameterName,
         int parameterIndex
+    );
+
+    void emitFloatParameterMove(
+        std::ostream& out,
+        const std::string& parameterName,
+        int parameterIndex,
+        const std::string& type
     );
 
 public:

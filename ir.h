@@ -86,6 +86,11 @@ struct IRInstruction {
     std::string operand2;
 
     std::string label;
+
+    // Optional value type metadata.  Used by code generation to
+    // distinguish floating-point operations, arguments, returns and
+    // memory accesses from their integer/pointer counterparts.
+    std::string valueType;
 };
 
 // Generate IR from AST/program
@@ -109,12 +114,23 @@ private:
     std::vector<std::string> continueLabels;
     std::string currentFuncName;
 
+    // Return type of the function currently being generated.
+    std::string currentReturnType;
+
     // String literal pool: raw bytes -> generated label.
     int stringCounter;
     std::unordered_map<std::string, std::string> stringLabels;
     std::vector<IRInstruction> stringDeclarations;
 
     std::string stringLabelFor(const std::string& value);
+
+    // Insert an explicit conversion when a value of one numeric
+    // type is used where another is required.
+    std::string coerceValue(
+        const std::string& value,
+        const std::string& fromType,
+        const std::string& toType
+    );
 
     std::string newTemp();
     std::string newLabel();
